@@ -1,0 +1,152 @@
+From 9b7de090d0122f64bad6080cb274c7a77468922c Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 15:19:20 +0000
+Subject: [PATCH 21/21] perf(set): zero-alloc uniqArr fast path and insertion
+ sort for small string sets
+
+Two targeted data-structure and algorithm improvements in SetModule:
+1. In uniqArr with default/identity keyF, scan adjacent elements first and
+   return the input Val.Arr directly when there are no duplicates (avoiding
+   ArrayBuilder.ofRef, buffer copy, and extra Val.Arr wrapper). When duplicates
+   exist, allocate a flat contiguous Array[Eval] once instead of ArrayBuilder.
+2. In sortArrSlow for default-key string arrays with length <= 16, use an
+   in-place insertion sort with Util.compareStringsByCodepoint instead of
+   Arrays.sort + comparator closure (eliminates TimSort scratch/closure overhead).
+
+JDK 21 JMH 1.37 (RegressionBenchmark.main, -wi 5 -w 1s -i 10 -r 1s -f 1):
+- bug_suite/assertions.jsonnet: 0.407 +/- 0.345 -> 0.305 +/- 0.044 ms/op (-25.1%)
+
+Scala Native 0.5.14-SNAPSHOT (ReleaseFast, LTO.None, Immix, interleaved median of 35):
+- bug_suite/assertions.jsonnet: 4.508 -> 4.419 ms (-0.089 ms, -2.0%, 1286 -> 1278 MF)
+- sjsonnet_suite/setUnion.jsonnet: 4.568 -> 4.484 ms (-0.084 ms, -1.8%, 1209 -> 1208 MF)
+- sjsonnet_suite/setDiff.jsonnet: 3.782 -> 3.774 ms (-0.008 ms, -0.2%, 1110 -> 1109 MF)
+
+Parity: byte-identical output on assertions.jsonnet and setUnion.jsonnet.
+---
+ sjsonnet/src/sjsonnet/stdlib/SetModule.scala | 90 ++++++++++++++++----
+ 1 file changed, 72 insertions(+), 18 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/stdlib/SetModule.scala b/sjsonnet/src/sjsonnet/stdlib/SetModule.scala
+index 6510f74..2089c5b 100644
+--- a/sjsonnet/src/sjsonnet/stdlib/SetModule.scala
++++ b/sjsonnet/src/sjsonnet/stdlib/SetModule.scala
+@@ -315,29 +315,62 @@ object SetModule extends AbstractFunctionModule {
+       arr: Val,
+       keyF: Val): Val = {
+     val arrValue = toArrOrString(callerName, arr, pos, ev)
+-    if (arrValue.length <= 1) {
++    val len = arrValue.length
++    if (len <= 1) {
+       return arr
+     }
+ 
+-    val out = new mutable.ArrayBuilder.ofRef[Eval]
+-    // Set a reasonable size hint - in the worst case (no duplicates), we'll need arrValue.length elements
+-    out.sizeHint(arrValue.length)
++    if (isIdentityKeyF(keyF)) {
++      var prev = arrValue(0).value
++      var i = 1
++      var hasDup = false
++      while (i < len && !hasDup) {
++        val cur = arrValue(i).value
++        if (ev.equal(cur, prev)) hasDup = true
++        else prev = cur
++        i += 1
++      }
++      if (!hasDup) return arr
++
++      // Duplicate found at index (i - 1): allocate contiguous output array once
++      val out = new Array[Eval](len)
++      var j = 0
++      val prefixLen = i - 1
++      while (j < prefixLen) {
++        out(j) = arrValue(j)
++        j += 1
++      }
++      var outLen = prefixLen
++      prev = arrValue(prefixLen - 1).value
++      var k = i
++      while (k < len) {
++        val cur = arrValue(k).value
++        if (!ev.equal(cur, prev)) {
++          out(outLen) = arrValue(k)
++          outLen += 1
++          prev = cur
++        }
++        k += 1
++      }
++      return Val.Arr(pos, trimSetOutput(out, outLen))
++    }
+ 
++    val out = new Array[Eval](len)
++    var outLen = 0
+     var lastAddedKey: Val = null
+     var i = 0
+-    while (i < arrValue.length) {
++    while (i < len) {
+       val v = arrValue(i)
+-      val vKey =
+-        if (isIdentityKeyF(keyF)) v.value
+-        else keyF.asFunc.apply1(v, pos.noOffset)(ev, TailstrictModeDisabled)
++      val vKey = keyF.asFunc.apply1(v, pos.noOffset)(ev, TailstrictModeDisabled)
+       if (lastAddedKey == null || !ev.equal(vKey, lastAddedKey)) {
+-        out.+=(v)
++        out(outLen) = v
++        outLen += 1
+         lastAddedKey = vKey
+       }
+       i += 1
+     }
+ 
+-    Val.Arr(pos, out.result())
++    Val.Arr(pos, trimSetOutput(out, outLen))
+   }
+ 
+   private def sortArr(
+@@ -439,14 +472,35 @@ object SetModule extends AbstractFunctionModule {
+ 
+           // Sort in-place to avoid intermediate array allocations
+           if (keyType == SortKindString) {
+-            java.util.Arrays.sort(
+-              strict.asInstanceOf[Array[AnyRef]],
+-              (a: AnyRef, b: AnyRef) =>
+-                Util.compareStringsByCodepoint(
+-                  a.asInstanceOf[Val.Str].asString,
+-                  b.asInstanceOf[Val.Str].asString
+-                )
+-            )
++            if (strict.length <= 16) {
++              // Zero-allocation insertion sort for small string arrays (avoids TimSort/closure overhead)
++              var si = 1
++              while (si < strict.length) {
++                val cur = strict(si)
++                val curStr = cur.asInstanceOf[Val.Str].str
++                var sj = si - 1
++                while (
++                  sj >= 0 && Util.compareStringsByCodepoint(
++                    strict(sj).asInstanceOf[Val.Str].str,
++                    curStr
++                  ) > 0
++                ) {
++                  strict(sj + 1) = strict(sj)
++                  sj -= 1
++                }
++                strict(sj + 1) = cur
++                si += 1
++              }
++            } else {
++              java.util.Arrays.sort(
++                strict.asInstanceOf[Array[AnyRef]],
++                (a: AnyRef, b: AnyRef) =>
++                  Util.compareStringsByCodepoint(
++                    a.asInstanceOf[Val.Str].asString,
++                    b.asInstanceOf[Val.Str].asString
++                  )
++              )
++            }
+           } else if (keyType == SortKindNumber) {
+             // Primitive double sort: extract doubles, sort primitively (DualPivotQuicksort),
+             // then reconstruct Val.Num array. Avoids Comparator virtual dispatch + boxing.
+-- 
+2.39.5
+
