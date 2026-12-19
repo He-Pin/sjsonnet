@@ -1,0 +1,119 @@
+From 0fb633d18674813592e3a661368185079b5d46b8 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 12:43:44 +0000
+Subject: [PATCH] perf(platform): cache per-thread MessageDigest via
+ ThreadLocal in computeHash
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Motivation & Mechanism:
+- Platform.computeHash called java.security.MessageDigest.getInstance(algorithm)
+  on every std.md5/sha1/sha256/sha512/sha3 invocation, paying repeated provider
+  lookup and digest context allocation on both JVM and Scala Native
+  (scala-native-crypto::0.4.0).
+- Cache one ThreadLocal[MessageDigest] per algorithm in src-jvm and src-native
+  Platform.scala and call md.reset() before md.digest(...). Keeps full
+  cross-platform scala-native-crypto support and thread safety.
+
+JDK 17/21 JMH 1.37 (-wi 3 -w 1s -i 5 -r 1s -f 1):
+- jdk17_suite/hash.jsonnet: 3.857 ± 0.347 -> 3.510 ± 1.724 ms/op (-9.0%)
+
+Scala Native (d9d6944f, ReleaseFast, LTO.None, Immix, median of 15):
+- -e 1 startup:             4.027 -> 3.606 ms (-10.5%), 1514 -> 1514 MF, 11356 -> 11180 KB RSS
+- jdk17_suite/hash.jsonnet: 15.758 -> 9.786 ms (-37.9%), 3684 -> 2628 MF (-1056), 17208 -> 14972 KB RSS (-2236 KB)
+- micro 200x sha256:        5.430 -> 5.230 ms (-3.7%), 1864 -> 1817 MF (-47), 12104 -> 11800 KB RSS (-304 KB)
+
+Tests & Parity:
+- jdk17_suite/hash.jsonnet and micro 200x sha256 byte-identical vs 53399e6.
+---
+ sjsonnet/src-jvm/sjsonnet/Platform.scala    | 26 +++++++++++++++------
+ sjsonnet/src-native/sjsonnet/Platform.scala | 26 +++++++++++++++------
+ 2 files changed, 38 insertions(+), 14 deletions(-)
+
+diff --git a/sjsonnet/src-jvm/sjsonnet/Platform.scala b/sjsonnet/src-jvm/sjsonnet/Platform.scala
+index 039b46f..a5682c8 100644
+--- a/sjsonnet/src-jvm/sjsonnet/Platform.scala
++++ b/sjsonnet/src-jvm/sjsonnet/Platform.scala
+@@ -505,19 +505,31 @@ object Platform {
+     }
+   }
+ 
+-  private def computeHash(algorithm: String, s: String): String =
+-    Hex.encode(java.security.MessageDigest.getInstance(algorithm).digest(s.getBytes(UTF_8)))
++  private def newDigestTL(algorithm: String): ThreadLocal[java.security.MessageDigest] =
++    ThreadLocal.withInitial(() => java.security.MessageDigest.getInstance(algorithm))
++
++  private val md5Digest = newDigestTL("MD5")
++  private val sha1Digest = newDigestTL("SHA-1")
++  private val sha256Digest = newDigestTL("SHA-256")
++  private val sha512Digest = newDigestTL("SHA-512")
++  private val sha3Digest = newDigestTL("SHA3-512")
++
++  private def computeHash(tl: ThreadLocal[java.security.MessageDigest], s: String): String = {
++    val md = tl.get()
++    md.reset()
++    Hex.encode(md.digest(s.getBytes(UTF_8)))
++  }
+ 
+-  def md5(s: String): String = computeHash("MD5", s)
++  def md5(s: String): String = computeHash(md5Digest, s)
+ 
+-  def sha1(s: String): String = computeHash("SHA-1", s)
++  def sha1(s: String): String = computeHash(sha1Digest, s)
+ 
+-  def sha256(s: String): String = computeHash("SHA-256", s)
++  def sha256(s: String): String = computeHash(sha256Digest, s)
+ 
+-  def sha512(s: String): String = computeHash("SHA-512", s)
++  def sha512(s: String): String = computeHash(sha512Digest, s)
+ 
+   // Same as go-jsonnet https://github.com/google/go-jsonnet/blob/2b4d7535f540f128e38830492e509a550eb86d57/builtins.go#L959
+-  def sha3(s: String): String = computeHash("SHA3-512", s)
++  def sha3(s: String): String = computeHash(sha3Digest, s)
+ 
+   private val xxHashFactory = XXHashFactory.fastestInstance()
+ 
+diff --git a/sjsonnet/src-native/sjsonnet/Platform.scala b/sjsonnet/src-native/sjsonnet/Platform.scala
+index 3b99327..097e58f 100644
+--- a/sjsonnet/src-native/sjsonnet/Platform.scala
++++ b/sjsonnet/src-native/sjsonnet/Platform.scala
+@@ -532,19 +532,31 @@ object Platform {
+     if (pos == out.length) out else java.util.Arrays.copyOf(out, pos)
+   }
+ 
+-  private def computeHash(algorithm: String, s: String): String =
+-    Hex.encode(java.security.MessageDigest.getInstance(algorithm).digest(utf8Bytes(s)))
++  private def newDigestTL(algorithm: String): ThreadLocal[java.security.MessageDigest] =
++    ThreadLocal.withInitial(() => java.security.MessageDigest.getInstance(algorithm))
++
++  private val md5Digest = newDigestTL("MD5")
++  private val sha1Digest = newDigestTL("SHA-1")
++  private val sha256Digest = newDigestTL("SHA-256")
++  private val sha512Digest = newDigestTL("SHA-512")
++  private val sha3Digest = newDigestTL("SHA3-512")
++
++  private def computeHash(tl: ThreadLocal[java.security.MessageDigest], s: String): String = {
++    val md = tl.get()
++    md.reset()
++    Hex.encode(md.digest(utf8Bytes(s)))
++  }
+ 
+-  def md5(s: String): String = computeHash("MD5", s)
++  def md5(s: String): String = computeHash(md5Digest, s)
+ 
+-  def sha1(s: String): String = computeHash("SHA-1", s)
++  def sha1(s: String): String = computeHash(sha1Digest, s)
+ 
+-  def sha256(s: String): String = computeHash("SHA-256", s)
++  def sha256(s: String): String = computeHash(sha256Digest, s)
+ 
+-  def sha512(s: String): String = computeHash("SHA-512", s)
++  def sha512(s: String): String = computeHash(sha512Digest, s)
+ 
+   // Same as go-jsonnet https://github.com/google/go-jsonnet/blob/2b4d7535f540f128e38830492e509a550eb86d57/builtins.go#L959
+-  def sha3(s: String): String = computeHash("SHA3-512", s)
++  def sha3(s: String): String = computeHash(sha3Digest, s)
+ 
+   def hashBytes(bytes: Array[Byte]): String =
+     scala.util.hashing.MurmurHash3.bytesHash(bytes).toHexString

@@ -1,7 +1,7 @@
 # sjsonnet Performance Patches (`p0-utf8-passthrough`)
 
 Base commit: `a29da84e5c2715515c4df781539409530a4c2c4d`
-HEAD: `53399e6`
+HEAD: `0fb633d`
 
 ## Patch Series
 
@@ -21,7 +21,8 @@ HEAD: `53399e6`
 | 0012 | `02f8a39` | perf(evaluator): relax TwoForCompArr to non-immediate bodies using extendSimple |
 | 0013 | `c6076d1` | perf(val): add bounded ConcatView depth and O(1) ConcatView.reversed |
 | 0014 | `a1bc947` | perf(evaluator): share inline object key arrays via MemberList._cachedInlineKeys |
-| 0016 | `53399e6` | `0016-lazy-gzip-only.patch`: net diff `a1bc947..53399e6`. Keeps `scala-native-crypto::0.4.0` (`java.security.MessageDigest`) for cross-platform hash support (both `PureCrypto` and `LazyCrypto` reverted). Keeps `LazyGzip.scala` (Linux-only `dlfcn.dlopen("libz.so.1", RTLD_LAZY)`); consider Linux-gating or reverting to `GZIPOutputStream` if cross-platform packaging is needed. |
+| 0016 | `53399e6` | `0016-lazy-gzip-only.patch`: keeps `scala-native-crypto::0.4.0` for cross-platform hash support; `LazyGzip.scala` (Linux-only `dlopen("libz.so.1", RTLD_LAZY)`). |
+| 0017 | `0fb633d` | perf(platform): cache per-thread MessageDigest via ThreadLocal in computeHash (`hash.jsonnet` JMH `-9.0%`, Native `-37.9%` / `-1056 MF` / `-2236 KB RSS`). |
 
 ## Apply
 
@@ -32,10 +33,13 @@ git am perf-patches/0001-*.patch perf-patches/0002-*.patch perf-patches/0003-*.p
   perf-patches/0010-*.patch perf-patches/0011-*.patch perf-patches/0012-*.patch \
   perf-patches/0013-*.patch perf-patches/0014-*.patch
 git apply perf-patches/0016-lazy-gzip-only.patch
+git am perf-patches/0017-perf-platform-cache-per-thread-MessageDigest-via-Thr.patch
 ```
 
-## Notes
+## Round 7 Benchmarks (`scala-native d9d6944f`, `ReleaseFast`, `LTO.None`, `Immix`)
 
-- `sjsonnet.native.3_3_9.compile` passes cleanly at `53399e6`.
-- Local `scala-native 0.5.14-SNAPSHOT` (`ReleaseFast`, `LTO.None`, `immix`, `LLVM_BIN=/usr/lib/llvm-16/bin`) hits an `ArrayIndexOutOfBoundsException` at `scala.scalanative.interflow.Eval.eval(Eval.scala:313)` when linking `scala-native-crypto` together with `LazyGzip.scala`.
-- Previous `a1bc947` (`scala-native-crypto` + `libz`) reference numbers on this machine: `-e 1` `3.180 ms | 1,023 MF | 10,668 KB`, `jdk17_suite/hash.jsonnet` `10.106 ms | 2,150 MF | 14,580 KB`.
+- `DT_NEEDED`: `[libm.so.6, libcrypto.so.3, libc.so.6]` (3,095 classes / 12,915 methods)
+- Baseline `53399e6`: `-e 1` `3.917 ms | 1,513 MF | 11,220 KB`, full 51-case `19W / 32L` (note: `d9d6944f` introduced ~`+490 MF` startup and `+45 ms` on `json_import_merge`/`json_import_object_has` vs earlier snapshot)
+- After `0017` (`0fb633d`):
+  - `jdk17_suite/hash.jsonnet`: JMH `3.857 -> 3.510 ms/op` (`-9.0%`), Native `15.758 -> 9.786 ms` (`-37.9%`, `-1,056 MF`, `-2,236 KB RSS`)
+  - Full 51-case: `18W / 33L` (`51/51` byte-identical parity vs `a1bc947`); `hash.jsonnet` net gap vs `jrsonnet` cut from `+10.82 ms` to `+4.55 ms`.
