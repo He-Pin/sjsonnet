@@ -1,0 +1,64 @@
+From eee24b8086b9507481c7d4a18479e519842e4f14 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 21:35:16 +0000
+Subject: [PATCH] perf(comp): compile pure numeric/compare bodies in
+ SingleForCompArr
+
+SingleForCompArr previously bypassed compilePureCompBody for non-RangeArr
+sources, mutating mutableScope inside try/finally and dispatching
+computeImmediateBody dynamically on every element.
+
+Compile pure non-literal bodies (excluding PureLiteralBody so
+[1 for x in [error ...]] keeps source laziness) and evaluate them
+directly when source.value(i) is a Val.Num, falling back cleanly to the
+existing mutableScope/computeImmediateBody path for non-Num values.
+
+Benchmarks (sjsonnet_suite/lazy_array_comprehension.jsonnet):
+- JDK 21 JMH 1.37 (-wi 5 -i 10 -f 1): 19.959 -> 17.173 ms/op (-14.0%)
+- Scala Native 0.5.14-SNAPSHOT Immix (n=21 interleaved):
+  130.361 -> 125.203 ms (-5.157 ms / -4.0%, 0.81x vs jrsonnet 154.617 ms)
+- Parity: byte-exact match vs baseline on benchmark and edge cases
+  (literal laziness, non-Num fallback, sparse indexing, error preservation).
+---
+ sjsonnet/src/sjsonnet/Evaluator.scala | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Evaluator.scala b/sjsonnet/src/sjsonnet/Evaluator.scala
+index f22ce5d..1cd7f7d 100644
+--- a/sjsonnet/src/sjsonnet/Evaluator.scala
++++ b/sjsonnet/src/sjsonnet/Evaluator.scala
+@@ -424,11 +424,31 @@ class Evaluator(
+   private final class SingleForCompArr(pos0: Position, source: Val.Arr, scope: ValScope, body: Expr)
+       extends Val.LazyIndexedArr(pos0, source.length) {
+     private val immediateBody = isImmediateCompBody(body)
++    private val pureBody =
++      if (!immediateBody) null
++      else {
++        val compiled = compilePureCompBody(body, scope.length, -1)
++        // Skip PureLiteralBody so `[1 for x in [error ...]]` keeps source laziness.
++        if (compiled != null && !compiled.isInstanceOf[PureLiteralBody]) compiled else null
++      }
+     private val mutableScope = if (immediateBody) scope.extendBy(1) else scope
+     private val mutableSlot = scope.length
+ 
+     protected def computeValue(i: Int): Val =
+-      if (immediateBody) {
++      if (pureBody != null) {
++        val elem = source.value(i)
++        elem match {
++          case n: Val.Num => pureBody.eval(n.rawDouble, 0.0)
++          case _ =>
++            val bindings = mutableScope.bindings
++            val previous = bindings(mutableSlot)
++            bindings(mutableSlot) = elem
++            try computeImmediateBody(body)(mutableScope)
++            finally {
++              bindings(mutableSlot) = previous
++            }
++        }
++      } else if (immediateBody) {
+         val bindings = mutableScope.bindings
+         val previous = bindings(mutableSlot)
+         bindings(mutableSlot) = source.eval(i)
+-- 
+2.39.5
