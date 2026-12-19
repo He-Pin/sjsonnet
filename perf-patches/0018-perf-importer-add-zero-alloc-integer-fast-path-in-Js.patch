@@ -1,0 +1,79 @@
+From 2fc46702bd4f97d88229cff406e08b392b05ddd0 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 13:33:18 +0000
+Subject: [PATCH] perf(importer): add zero-alloc integer fast path in
+ JsonImportVisitor.parseNumber
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Motivation & Mechanism:
+- JsonImportVisitor.parseNumber called s.toString.toDouble for every JSON number
+  even when ujson already reports decIndex == -1 && expIndex == -1.
+- Add a direct digit-accumulation fast path for integers up to 15 chars
+  (exact in IEEE-754 Double and strictly below 2^53), avoiding String allocation
+  and full floating-point parsing. Falls back to s.toString.toDouble for floats,
+  exponents, or longer numbers.
+
+JDK 17/21 JMH 1.37 (-wi 3 -w 1s -i 5 -r 1s -f 1):
+- sjsonnet_suite/json_import_merge.jsonnet:      33.759 ± 11.542 -> 28.265 ± 5.858 ms/op (-16.3%)
+- sjsonnet_suite/json_import_object_has.jsonnet: 34.686 ± 12.181 -> 25.888 ± 4.688 ms/op (-25.4%)
+
+Scala Native (stacked 44efe5cc, ReleaseFast, LTO.None, Immix, median of 15):
+- sjsonnet_suite/json_import_merge.jsonnet:      74.650 -> 67.571 ms (-9.5%, -1306 MF, -5248 KB RSS; 0.84x vs JR 80.803 ms)
+- sjsonnet_suite/json_import_object_has.jsonnet: 78.302 -> 70.080 ms (-10.5%, -1853 MF, -7384 KB RSS; 0.79x vs JR 88.836 ms)
+
+Tests & Parity:
+- json_import_merge and json_import_object_has byte-identical vs 0fb633d.
+- Note: an earlier open-addressed seen-table trial in JsonImportVisitor was
+  reverted due to rehashing/probing regressions (JMH 33.8->38.4 ms/op, Native
+  72.4->86.4 ms).
+---
+ sjsonnet/src/sjsonnet/Importer.scala | 27 +++++++++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Importer.scala b/sjsonnet/src/sjsonnet/Importer.scala
+index f5a2257..cfcfc46 100644
+--- a/sjsonnet/src/sjsonnet/Importer.scala
++++ b/sjsonnet/src/sjsonnet/Importer.scala
+@@ -466,7 +466,7 @@ object CachedResolver {
+     def visitFloat64StringParts(s: CharSequence, decIndex: Int, expIndex: Int, index: Int): Val =
+       Val.Num(
+         pos(index),
+-        parseNumber(s)
++        parseNumber(s, decIndex, expIndex)
+       )
+ 
+     def visitString(s: CharSequence, index: Int): Val = {
+@@ -483,7 +483,30 @@ object CachedResolver {
+     private def intern(s: String): String =
+       if (s.length > 1024) s else internedStrings.getOrElseUpdate(s, s)
+ 
+-    private def parseNumber(s: CharSequence): Double = {
++    private def parseNumber(s: CharSequence, decIndex: Int, expIndex: Int): Double = {
++      if (decIndex == -1 && expIndex == -1) {
++        val len = s.length()
++        if (len > 0 && len <= 15) {
++          var i = 0
++          var neg = false
++          val first = s.charAt(0)
++          if (first == '-') {
++            neg = true
++            i = 1
++          }
++          if (i < len) {
++            var acc = 0L
++            var ok = true
++            while (i < len && ok) {
++              val d = s.charAt(i) - '0'
++              if (d >= 0 && d <= 9) acc = acc * 10L + d
++              else ok = false
++              i += 1
++            }
++            if (ok) return if (neg) -acc.toDouble else acc.toDouble
++          }
++        }
++      }
+       val value = s.toString.toDouble
+       if (!java.lang.Double.isFinite(value)) throw new InvalidJsonNumber
+       value
