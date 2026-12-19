@@ -1,0 +1,101 @@
+From c920dc98876d80cc214a1c54092ed8cb8f51d31d Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 09:10:43 +0000
+Subject: [PATCH] perf(native): use direct utf8Bytes encoder in
+ Platform.computeHash
+
+---
+ sjsonnet/src-native/sjsonnet/Platform.scala | 77 ++++++++++++++++++++-
+ 1 file changed, 76 insertions(+), 1 deletion(-)
+
+diff --git a/sjsonnet/src-native/sjsonnet/Platform.scala b/sjsonnet/src-native/sjsonnet/Platform.scala
+index 5f5f990..08e42fa 100644
+--- a/sjsonnet/src-native/sjsonnet/Platform.scala
++++ b/sjsonnet/src-native/sjsonnet/Platform.scala
+@@ -485,8 +485,83 @@ object Platform {
+     result.mkString("\n")
+   }
+ 
++  /**
++   * Direct UTF-8 encoder bypassing Scala Native's slow `CharsetEncoder` path in
++   * `String.getBytes(UTF_8)`. Produces bytes identical to `s.getBytes(UTF_8)`, including replacing
++   * lone surrogates with U+FFFD.
++   */
++  private def utf8Bytes(s: String): Array[Byte] = {
++    val len = s.length
++    var byteLen = 0
++    var i = 0
++    var nonAscii = false
++    while (i < len) {
++      val c = s.charAt(i)
++      if (c < 0x80) {
++        byteLen += 1
++      } else {
++        nonAscii = true
++        if (c < 0x800) {
++          byteLen += 2
++        } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(
++            s.charAt(i + 1)
++          )) {
++          byteLen += 4
++          i += 1
++        } else {
++          byteLen += 3
++        }
++      }
++      i += 1
++    }
++    val out = new Array[Byte](byteLen)
++    var pos = 0
++    i = 0
++    if (!nonAscii) {
++      while (i < len) {
++        out(i) = s.charAt(i).toByte
++        i += 1
++      }
++    } else {
++      while (i < len) {
++        val c = s.charAt(i)
++        if (c < 0x80) {
++          out(pos) = c.toByte
++          pos += 1
++        } else if (c < 0x800) {
++          out(pos) = (0xc0 | (c >> 6)).toByte
++          out(pos + 1) = (0x80 | (c & 0x3f)).toByte
++          pos += 2
++        } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(
++            s.charAt(i + 1)
++          )) {
++          val cp = Character.toCodePoint(c, s.charAt(i + 1))
++          out(pos) = (0xf0 | (cp >> 18)).toByte
++          out(pos + 1) = (0x80 | ((cp >> 12) & 0x3f)).toByte
++          out(pos + 2) = (0x80 | ((cp >> 6) & 0x3f)).toByte
++          out(pos + 3) = (0x80 | (cp & 0x3f)).toByte
++          pos += 4
++          i += 1
++        } else if (Character.isSurrogate(c)) {
++          // Lone surrogate -> UTF-8 replacement character U+FFFD
++          out(pos) = 0xef.toByte
++          out(pos + 1) = 0xbf.toByte
++          out(pos + 2) = 0xbd.toByte
++          pos += 3
++        } else {
++          out(pos) = (0xe0 | (c >> 12)).toByte
++          out(pos + 1) = (0x80 | ((c >> 6) & 0x3f)).toByte
++          out(pos + 2) = (0x80 | (c & 0x3f)).toByte
++          pos += 3
++        }
++        i += 1
++      }
++    }
++    out
++  }
++
+   private def computeHash(algorithm: String, s: String): String =
+-    Hex.encode(java.security.MessageDigest.getInstance(algorithm).digest(s.getBytes(UTF_8)))
++    Hex.encode(java.security.MessageDigest.getInstance(algorithm).digest(utf8Bytes(s)))
+ 
+   def md5(s: String): String = computeHash("MD5", s)
+ 
+-- 
+2.39.5

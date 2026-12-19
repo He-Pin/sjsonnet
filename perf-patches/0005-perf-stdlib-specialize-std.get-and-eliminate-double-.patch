@@ -1,0 +1,105 @@
+From 16d59064421a529a9a2ecf88818ccf09bb911d51 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 08:39:03 +0000
+Subject: [PATCH] perf(stdlib): specialize std.get and eliminate double lookup
+ via Val.Obj.valueOrNull
+
+---
+ sjsonnet/src/sjsonnet/Val.scala               | 24 +++++++++++
+ .../src/sjsonnet/stdlib/ObjectModule.scala    | 41 +++++++++++++++++--
+ 2 files changed, 62 insertions(+), 3 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Val.scala b/sjsonnet/src/sjsonnet/Val.scala
+index 9156b4a..1ba4f06 100644
+--- a/sjsonnet/src/sjsonnet/Val.scala
++++ b/sjsonnet/src/sjsonnet/Val.scala
+@@ -2473,6 +2473,30 @@ object Val {
+       }
+     }
+ 
++    def valueOrNull(k: String, pos: Position, self: Obj = this)(implicit
++        evaluator: EvalScope): Val = {
++      if (static) {
++        valueCache.get(k)
++      } else {
++        if ((self eq this) && excludedKeys != null && excludedKeys.contains(k)) {
++          return null
++        }
++        val cacheKey: Any = if (self eq this) k else (k, self)
++        if (ck1 != null && ck1 == cacheKey) {
++          return cv1
++        }
++        if (ck2 != null && ck2 == cacheKey) {
++          return cv2
++        }
++        val cachedValue = if (valueCache != null) valueCache.get(cacheKey) else null
++        if (cachedValue != null) {
++          cachedValue
++        } else {
++          valueRaw(k, self, pos, this, cacheKey)
++        }
++      }
++    }
++
+     def value(k: String, pos: Position, self: Obj = this)(implicit evaluator: EvalScope): Val = {
+       if (static) {
+         val vc = valueCache; vc.get(k) match {
+diff --git a/sjsonnet/src/sjsonnet/stdlib/ObjectModule.scala b/sjsonnet/src/sjsonnet/stdlib/ObjectModule.scala
+index 40c5987..7d027aa 100644
+--- a/sjsonnet/src/sjsonnet/stdlib/ObjectModule.scala
++++ b/sjsonnet/src/sjsonnet/stdlib/ObjectModule.scala
+@@ -174,14 +174,49 @@ object ObjectModule extends AbstractFunctionModule {
+       val obj = args(0).value.asObj
+       val k = args(1).value.asString
+       val incHidden = args(3).value.asBoolean
+-      if (incHidden && obj.containsKey(k)) {
+-        obj.value(k, pos.noOffset, obj)(ev)
+-      } else if (!incHidden && obj.containsVisibleKey(k)) {
++      if (incHidden) {
++        val v = obj.valueOrNull(k, pos.noOffset, obj)(ev)
++        if (v != null) v else args(2).value
++      } else if (obj.containsVisibleKey(k)) {
+         obj.value(k, pos.noOffset, obj)(ev)
+       } else {
+         args(2).value
+       }
+     }
++
++    override def specialize(args: Array[Expr], tailstrict: Boolean): (Val.Builtin, Array[Expr]) =
++      args match {
++        case Array(o, s: Val.Str, default, Val.True(_))  => (new SpecKeyTrue(s.str), Array(o, default))
++        case Array(o, f, default, Val.True(_))           => (SpecTrue, Array(o, f, default))
++        case Array(o, s: Val.Str, default, Val.False(_)) =>
++          (new SpecKeyFalse(s.str), Array(o, default))
++        case _ => null
++      }
++
++    private final class SpecKeyTrue(f: String) extends Val.Builtin2("get", "o", "default") {
++      def evalRhs(o: Eval, default: Eval, ev: EvalScope, pos: Position): Val = {
++        val obj = o.value.asObj
++        val v = obj.valueOrNull(f, pos.noOffset, obj)(ev)
++        if (v != null) v else default.value
++      }
++    }
++
++    private object SpecTrue extends Val.Builtin3("get", "o", "f", "default") {
++      def evalRhs(o: Eval, f: Eval, default: Eval, ev: EvalScope, pos: Position): Val = {
++        val obj = o.value.asObj
++        val k = f.value.asString
++        val v = obj.valueOrNull(k, pos.noOffset, obj)(ev)
++        if (v != null) v else default.value
++      }
++    }
++
++    private final class SpecKeyFalse(f: String) extends Val.Builtin2("get", "o", "default") {
++      def evalRhs(o: Eval, default: Eval, ev: EvalScope, pos: Position): Val = {
++        val obj = o.value.asObj
++        if (obj.containsVisibleKey(f)) obj.value(f, pos.noOffset, obj)(ev)
++        else default.value
++      }
++    }
+   }
+ 
+   /**
+-- 
+2.39.5

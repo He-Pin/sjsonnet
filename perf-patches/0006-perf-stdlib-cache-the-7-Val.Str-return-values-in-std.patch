@@ -1,0 +1,41 @@
+From 3d05c68306b4f85bbb9944ed66f72523f65c5eb0 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 08:42:31 +0000
+Subject: [PATCH] perf(stdlib): cache the 7 Val.Str return values in std.type
+
+---
+ sjsonnet/src/sjsonnet/stdlib/TypeModule.scala | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/sjsonnet/src/sjsonnet/stdlib/TypeModule.scala b/sjsonnet/src/sjsonnet/stdlib/TypeModule.scala
+index 6a77db6..eb07ef0 100644
+--- a/sjsonnet/src/sjsonnet/stdlib/TypeModule.scala
++++ b/sjsonnet/src/sjsonnet/stdlib/TypeModule.scala
+@@ -123,7 +123,24 @@ object TypeModule extends AbstractFunctionModule {
+    * std.isBoolean(v), std.isFunction(v), std.isNumber(v), std.isObject(v), and std.isString(v).
+    */
+   private object Type extends Val.Builtin1("type", "x") {
+-    def evalRhs(x: Eval, ev: EvalScope, pos: Position): Val = Val.Str(pos, x.value.prettyName)
++    private val strArray = Val.Str(dummyPos, "array")
++    private val strBoolean = Val.Str(dummyPos, "boolean")
++    private val strFunction = Val.Str(dummyPos, "function")
++    private val strNull = Val.Str(dummyPos, "null")
++    private val strNumber = Val.Str(dummyPos, "number")
++    private val strObject = Val.Str(dummyPos, "object")
++    private val strString = Val.Str(dummyPos, "string")
++
++    def evalRhs(x: Eval, ev: EvalScope, pos: Position): Val = x.value match {
++      case _: Val.Arr  => strArray
++      case _: Val.Bool => strBoolean
++      case _: Val.Func => strFunction
++      case _: Val.Null => strNull
++      case _: Val.Num  => strNumber
++      case _: Val.Obj  => strObject
++      case _: Val.Str  => strString
++      case other       => Val.Str(pos, other.prettyName)
++    }
+   }
+ 
+   /**
+-- 
+2.39.5

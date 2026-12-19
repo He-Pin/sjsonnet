@@ -1,0 +1,110 @@
+From f345572c8dfbaf66023131132554f3895542b84b Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 09:14:50 +0000
+Subject: [PATCH] perf(parser): add direct fast path for non-negative integer
+ array literals
+
+---
+ sjsonnet/src/sjsonnet/Parser.scala | 85 +++++++++++++++++++++++++++++-
+ 1 file changed, 84 insertions(+), 1 deletion(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Parser.scala b/sjsonnet/src/sjsonnet/Parser.scala
+index bdb339d..c2f56f8 100644
+--- a/sjsonnet/src/sjsonnet/Parser.scala
++++ b/sjsonnet/src/sjsonnet/Parser.scala
+@@ -517,9 +517,92 @@ class Parser(
+ 
+   def arr[$: P](pos: Position): P[Expr] = arr(pos, 0)
+ 
++  /**
++   * Fast path for array literals consisting solely of plain non-negative ASCII integers
++   * (e.g. byte arrays or sorted integer sets). Leaves the closing `]` unconsumed to match
++   * [[arrBody]]. Bails out cleanly to [[arrBody]] on any non-matching token or leading zero.
++   */
++  private def tryParseIntArray[$: P](pos: Position): P[Expr] = {
++    val ctx = P.current
++    val input = ctx.input
++    val startIdx = ctx.index
++    input match {
++      case indexed: IndexedParserInput if startIdx < indexed.data.length =>
++        val data = indexed.data
++        val dataLen = data.length
++        val firstCh = data.charAt(startIdx)
++        if (firstCh < '0' || firstCh > '9') {
++          ctx.freshFailure(startIdx)
++        } else {
++          var i = startIdx
++          var buf = new Array[Eval](16)
++          var count = 0
++          while (i < dataLen) {
++            val c0 = data.charAt(i)
++            if (c0 < '0' || c0 > '9') {
++              return ctx.freshFailure(startIdx)
++            }
++            var num = (c0 - '0').toLong
++            var digits = 1
++            i += 1
++            var readingDigits = true
++            while (readingDigits && i < dataLen) {
++              val c = data.charAt(i)
++              if (c >= '0' && c <= '9') {
++                if ((digits == 1 && c0 == '0') || digits >= 15) {
++                  return ctx.freshFailure(startIdx)
++                }
++                num = num * 10L + (c - '0')
++                digits += 1
++                i += 1
++              } else {
++                readingDigits = false
++              }
++            }
++            if (count == buf.length) {
++              buf = java.util.Arrays.copyOf(buf, buf.length << 1)
++            }
++            buf(count) = Val.cachedNum(pos, num.toDouble)
++            count += 1
++            while (i < dataLen && {
++                val ws = data.charAt(i)
++                ws == ' ' || ws == '\t' || ws == '\n' || ws == '\r'
++              }
++            ) i += 1
++            if (i >= dataLen) return ctx.freshFailure(startIdx)
++            val sep = data.charAt(i)
++            if (sep == ']') {
++              val out = if (count == buf.length) buf else java.util.Arrays.copyOf(buf, count)
++              return ctx.freshSuccess(Val.Arr(pos, out), i)
++            } else if (sep == ',') {
++              i += 1
++              while (i < dataLen && {
++                  val ws = data.charAt(i)
++                  ws == ' ' || ws == '\t' || ws == '\n' || ws == '\r'
++                }
++              ) i += 1
++              if (i >= dataLen) return ctx.freshFailure(startIdx)
++              if (data.charAt(i) == ']') {
++                val out = if (count == buf.length) buf else java.util.Arrays.copyOf(buf, count)
++                return ctx.freshSuccess(Val.Arr(pos, out), i)
++              }
++            } else {
++              return ctx.freshFailure(startIdx)
++            }
++          }
++          ctx.freshFailure(startIdx)
++        }
++      case _ => ctx.freshFailure(startIdx)
++    }
++  }
++
+   def arr[$: P](pos: Position, currentDepth: Int): P[Expr] = {
+     checkParseDepth(currentDepth)
+-    P(&("]").map(_ => Val.Arr(pos, emptyLazyArray)) | arrBody(pos, currentDepth + 1))
++    P(
++      &("]").map(_ => Val.Arr(pos, emptyLazyArray)) |
++      tryParseIntArray(pos) |
++      arrBody(pos, currentDepth + 1)
++    )
+   }
+ 
+   def compSuffix[$: P]: P[Left[(Expr.ForSpec, Seq[Expr.CompSpec]), Nothing]] = compSuffix(0)
+-- 
+2.39.5
