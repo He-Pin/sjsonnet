@@ -1,0 +1,143 @@
+From 562de429b379f863db576bd1d2f173b39fd9fbd7 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 15:15:52 +0000
+Subject: [PATCH 20/21] perf(renderer): specialize BaseByteRenderer escape loop
+ for String
+
+Add appendEscapedString(str: String) fast path in BaseByteRenderer when
+escapeUnicode is false and CharSWAR.hasEscapeChar(str) is true. Avoids
+per-char CharSequence interface dispatch and moves buffer capacity checks
+out of the printable-ASCII inner loop by bounding each run with safeEnd.
+
+JDK 21 JMH 1.37 (RegressionBenchmark.main, -wi 5 -w 1s -i 10 -r 1s -f 1):
+- cpp_suite/large_string_template.jsonnet: 2.295 +/- 0.771 -> 2.032 +/- 0.134 ms/op (-11.5%)
+
+Scala Native 0.5.14-SNAPSHOT (ReleaseFast, LTO.None, Immix, median of 15):
+- cpp_suite/large_string_template.jsonnet: 8.063 -> 7.236 ms (-10.3%, 2010 -> 2012 MF, 14600 -> 14640 KB)
+- _lst_nofmt.jsonnet: 7.202 -> 6.337 ms (-12.0%)
+- -e 1 startup: 3.045 ms | 1013 MF | 10648 KB
+
+Parity: byte-identical output on large_string_template.jsonnet.
+---
+ sjsonnet/src/sjsonnet/BaseByteRenderer.scala | 98 +++++++++++++++++++-
+ 1 file changed, 97 insertions(+), 1 deletion(-)
+
+diff --git a/sjsonnet/src/sjsonnet/BaseByteRenderer.scala b/sjsonnet/src/sjsonnet/BaseByteRenderer.scala
+index 56a819e..5be09c5 100644
+--- a/sjsonnet/src/sjsonnet/BaseByteRenderer.scala
++++ b/sjsonnet/src/sjsonnet/BaseByteRenderer.scala
+@@ -291,7 +291,7 @@ class BaseByteRenderer[T <: java.io.OutputStream](
+       return
+     }
+     if (CharSWAR.hasEscapeChar(str)) {
+-      appendEscapedStringBytes(str, escapeUnicode = false)
++      appendEscapedString(str)
+       return
+     }
+     val bytes = str.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+@@ -334,6 +334,102 @@ class BaseByteRenderer[T <: java.io.OutputStream](
+     }
+   }
+ 
++  /**
++   * Fast path for escaping a concrete String when escapeUnicode is false. Avoids CharSequence
++   * interface dispatch and moves buffer capacity checks out of the printable-ASCII inner loop.
++   */
++  private def appendEscapedString(str: String): Unit = {
++    val len = str.length
++    elemBuilder.ensureLength(len + 2)
++    var arr = elemBuilder.arr
++    var outPos = elemBuilder.length
++    arr(outPos) = '"'.toByte
++    outPos += 1
++    var i = 0
++    while (i < len) {
++      val avail = arr.length - outPos - 6
++      if (avail <= 0) {
++        elemBuilder.length = outPos
++        elemBuilder.ensureLength(Math.max(len - i + 32, 64))
++        arr = elemBuilder.arr
++      } else {
++        var safeEnd = i + avail
++        if (safeEnd > len) safeEnd = len
++        while (i < safeEnd) {
++          val c = str.charAt(i)
++          if (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') {
++            arr(outPos) = c.toByte
++            outPos += 1
++            i += 1
++          } else {
++            if (c < 0x80 || (c >= 0x7f && c <= 0x9f)) {
++              c match {
++                case '"' =>
++                  arr(outPos) = '\\'.toByte; arr(outPos + 1) = '"'.toByte; outPos += 2
++                case '\\' =>
++                  arr(outPos) = '\\'.toByte; arr(outPos + 1) = '\\'.toByte; outPos += 2
++                case '\b' =>
++                  arr(outPos) = '\\'.toByte; arr(outPos + 1) = 'b'.toByte; outPos += 2
++                case '\f' =>
++                  arr(outPos) = '\\'.toByte; arr(outPos + 1) = 'f'.toByte; outPos += 2
++                case '\n' =>
++                  arr(outPos) = '\\'.toByte; arr(outPos + 1) = 'n'.toByte; outPos += 2
++                case '\r' =>
++                  arr(outPos) = '\\'.toByte; arr(outPos + 1) = 'r'.toByte; outPos += 2
++                case '\t' =>
++                  arr(outPos) = '\\'.toByte; arr(outPos + 1) = 't'.toByte; outPos += 2
++                case _ =>
++                  arr(outPos) = '\\'.toByte
++                  arr(outPos + 1) = 'u'.toByte
++                  arr(outPos + 2) = BaseByteRenderer.HEX_BYTES((c >> 12) & 0xf)
++                  arr(outPos + 3) = BaseByteRenderer.HEX_BYTES((c >> 8) & 0xf)
++                  arr(outPos + 4) = BaseByteRenderer.HEX_BYTES((c >> 4) & 0xf)
++                  arr(outPos + 5) = BaseByteRenderer.HEX_BYTES(c & 0xf)
++                  outPos += 6
++              }
++            } else if (c < 0x800) {
++              arr(outPos) = (0xc0 | (c >> 6)).toByte
++              arr(outPos + 1) = (0x80 | (c & 0x3f)).toByte
++              outPos += 2
++            } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len && {
++                val low = str.charAt(i + 1)
++                low >= 0xdc00 && low <= 0xdfff
++              }
++            ) {
++              val cp = Character.toCodePoint(c, str.charAt(i + 1))
++              arr(outPos) = (0xf0 | (cp >> 18)).toByte
++              arr(outPos + 1) = (0x80 | ((cp >> 12) & 0x3f)).toByte
++              arr(outPos + 2) = (0x80 | ((cp >> 6) & 0x3f)).toByte
++              arr(outPos + 3) = (0x80 | (cp & 0x3f)).toByte
++              outPos += 4
++              i += 1
++            } else if (c >= 0xd800 && c <= 0xdfff) {
++              arr(outPos) = 0xef.toByte
++              arr(outPos + 1) = 0xbf.toByte
++              arr(outPos + 2) = 0xbd.toByte
++              outPos += 3
++            } else {
++              arr(outPos) = (0xe0 | (c >> 12)).toByte
++              arr(outPos + 1) = (0x80 | ((c >> 6) & 0x3f)).toByte
++              arr(outPos + 2) = (0x80 | (c & 0x3f)).toByte
++              outPos += 3
++            }
++            i += 1
++            // Force outer loop to recompute safeEnd against remaining buffer space
++            safeEnd = i
++          }
++        }
++      }
++    }
++    if (outPos >= arr.length) {
++      elemBuilder.length = outPos
++      elemBuilder.ensureLength(1)
++      arr = elemBuilder.arr
++    }
++    arr(outPos) = '"'.toByte
++    elemBuilder.length = outPos + 1
++  }
++
+   private def appendEscapedStringBytes(s: CharSequence, escapeUnicode: Boolean): Unit = {
+     val len = s.length
+     elemBuilder.ensureLength(len + 2)
+-- 
+2.39.5
+
