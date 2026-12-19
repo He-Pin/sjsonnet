@@ -1,0 +1,38 @@
+From 81557040cd433bf435ed6604551563e4e1a5aa9f Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 08:14:56 +0000
+Subject: [PATCH] perf(renderer): fast-path -0.0 check in
+ RenderUtils.renderDouble and isExactLongDouble
+
+---
+ sjsonnet/src/sjsonnet/Renderer.scala | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Renderer.scala b/sjsonnet/src/sjsonnet/Renderer.scala
+index e9183e1..4a427b3 100644
+--- a/sjsonnet/src/sjsonnet/Renderer.scala
++++ b/sjsonnet/src/sjsonnet/Renderer.scala
+@@ -631,7 +631,7 @@ object RenderUtils {
+    * normalizes scientific notation to lowercase 'e', explicit sign, and minimum 2 exponent digits.
+    */
+   def renderDouble(d: Double): String = {
+-    if (java.lang.Double.compare(d, -0.0) == 0) return "-0"
++    if (d == 0.0 && java.lang.Double.doubleToRawLongBits(d) < 0L) return "-0"
+     val l = d.toLong
+     if (isExactLongDouble(d, l)) {
+       if (l >= 0 && l < 256) intStrCache(l.toInt)
+@@ -654,10 +654,10 @@ object RenderUtils {
+   private final val LongUpperExclusive = 9223372036854775808.0
+ 
+   private[sjsonnet] def isExactLongDouble(d: Double, l: Long): Boolean =
+-    java.lang.Double.compare(d, -0.0) != 0 &&
+     l.toDouble == d &&
+     d >= Long.MinValue.toDouble &&
+-    d < LongUpperExclusive
++    d < LongUpperExclusive &&
++    (d != 0.0 || java.lang.Double.doubleToRawLongBits(d) == 0L)
+ 
+   private final val DoubleFractionMask = 0x000fffffffffffffL
+   private final val DoubleHiddenBit = 0x0010000000000000L
+-- 
+2.39.5
