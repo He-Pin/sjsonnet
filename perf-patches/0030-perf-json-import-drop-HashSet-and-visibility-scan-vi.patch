@@ -1,0 +1,104 @@
+From 6f40c22023fec5c1f851b4e95180ca897568ab70 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 22:01:08 +0000
+Subject: [PATCH] perf(json-import): drop HashSet and visibility scan via
+ post-sort duplicate check
+
+JsonImportVisitor.visitObject previously allocated a java.util.HashSet per
+object (growing to ~1024 entries for large JSON objects) solely to detect
+duplicate keys, then immediately ran Materializer.computeSortedInlineOrder
+which scanned memberArray twice for Visibility.Hidden even though strict
+JSON imports only produce Visibility.Normal members.
+
+Add Materializer.computeSortedInlineOrderAllVisibleUnique to build the
+order array in one pass, sort it, and check adjacent keys for duplicates
+(returning null so JsonImportVisitor throws DuplicateJsonKey and falls back
+to parseJsonnet). Remove the upfront HashSet allocation from visitObject.
+
+Benchmarks:
+- JDK 21 JMH 1.37 (-wi 3 -i 5 -f 1):
+  - json_import_merge.jsonnet: 30.094 -> 27.045 ms/op (-10.1%)
+  - json_import_object_has.jsonnet: 29.793 -> 27.277 ms/op (-8.4%)
+- Scala Native 0.5.14-SNAPSHOT Immix (n=21 interleaved):
+  - json_import_object_fields_repeat: 44.410 -> 41.945 ms (-5.6%, 0.212x vs JR)
+  - json_import_object_fields_all_repeat: 46.804 -> 41.864 ms (-10.6%, 0.208x vs JR)
+  - json_import_object_has: 77.510 -> 71.005 ms (-8.4%, 0.748x vs JR)
+  - json_import_merge: 71.954 -> 69.950 ms (-2.8%, 0.822x vs JR)
+- Parity: byte-exact match on all 4 benchmarks; duplicate-key JSON fallback
+  verified (ParseError: Expected no duplicate field).
+---
+ sjsonnet/src/sjsonnet/Importer.scala     |  9 +++++----
+ sjsonnet/src/sjsonnet/Materializer.scala | 24 ++++++++++++++++++++++++
+ 2 files changed, 29 insertions(+), 4 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Importer.scala b/sjsonnet/src/sjsonnet/Importer.scala
+index cfcfc46..698c7f1 100644
+--- a/sjsonnet/src/sjsonnet/Importer.scala
++++ b/sjsonnet/src/sjsonnet/Importer.scala
+@@ -412,7 +412,6 @@ object CachedResolver {
+       enterContainer()
+       val startPos = pos(index)
+       new upickle.core.ObjVisitor[Val, Val] {
+-        private val seen = new util.HashSet[String]()
+         private val keys = new mutable.ArrayBuilder.ofRef[String]
+         private val members = new mutable.ArrayBuilder.ofRef[Val.Obj.Member]
+         if (length >= 0) keys.sizeHint(length)
+@@ -422,7 +421,6 @@ object CachedResolver {
+         def visitKey(index: Int): upickle.core.StringVisitor.type = upickle.core.StringVisitor
+         def visitKeyValue(s: Any): Unit = key = intern(s.toString)
+         def visitValue(v: Val, index: Int): Unit = {
+-          if (!seen.add(key)) throw new DuplicateJsonKey
+           keys += key
+           // Imported JSON literals can be shared through ParseCache/Preloader across evaluators.
+           // Keep their inline object members immutable by disabling Val.Obj's lazy field cache.
+@@ -451,8 +449,11 @@ object CachedResolver {
+             keyArray,
+             memberArray
+           )
+-          if (keyArray.length > 1)
+-            obj._sortedInlineOrder = Materializer.computeSortedInlineOrder(keyArray, memberArray)
++          if (keyArray.length > 1) {
++            val order = Materializer.computeSortedInlineOrderAllVisibleUnique(keyArray)
++            if (order == null) throw new DuplicateJsonKey
++            obj._sortedInlineOrder = order
++          }
+           obj._skipFieldCache = true
+           obj
+         }
+diff --git a/sjsonnet/src/sjsonnet/Materializer.scala b/sjsonnet/src/sjsonnet/Materializer.scala
+index f5bcb8f..d464a02 100644
+--- a/sjsonnet/src/sjsonnet/Materializer.scala
++++ b/sjsonnet/src/sjsonnet/Materializer.scala
+@@ -683,6 +683,30 @@ object Materializer extends Materializer {
+     order
+   }
+ 
++  /**
++   * Variant of [[computeSortedInlineOrder]] for all-visible objects (such as strict JSON imports).
++   * Skips the visibility scan and checks for duplicate keys after sorting, returning `null` if any
++   * duplicate key is found so the caller can eliminate an upfront HashSet allocation.
++   */
++  private[sjsonnet] def computeSortedInlineOrderAllVisibleUnique(
++      keys: Array[String]
++  ): Array[Int] = {
++    val n = keys.length
++    val order = new Array[Int](n)
++    var i = 0
++    while (i < n) {
++      order(i) = i
++      i += 1
++    }
++    sortInlineOrder(order, keys, n)
++    i = 1
++    while (i < n) {
++      if (keys(order(i)) == keys(order(i - 1))) return null
++      i += 1
++    }
++    order
++  }
++
+   private def sortInlineOrder(order: Array[Int], keys: Array[String], len: Int): Unit = {
+     if (len <= 1) return
+     if (len <= 16) insertionSortInlineOrder(order, keys, 0, len - 1)
+-- 
+2.39.5
