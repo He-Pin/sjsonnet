@@ -1,0 +1,81 @@
+From 97d39daf27c56cf7df1fda7b414acd99828d5a6c Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 21:29:22 +0000
+Subject: [PATCH] perf(comp): fix dead isHoistSafeBuiltin check and add cursor
+ to PureTwoRangeCompArr
+
+ArrayModule.Range sets staticSafe = false solely to prevent StaticOptimizer
+from eagerly materializing lazy RangeArr instances. Evaluator.isHoistSafeBuiltin
+checked f.staticSafe && f.functionName == "range", which was always false,
+silently disabling PureTwoRangeCompArr and TwoForCompArr and forcing nested
+range comprehensions through eager visitCompFused allocation.
+
+Drop the redundant f.staticSafe check (hoisting range out of a comprehension
+loop is safe since visitComp already short-circuits when outer.length == 0),
+and add a sequential (curOuter, curInner, curOuterVal) cursor to
+PureTwoRangeCompArr to avoid per-element integer division and repeated
+outer.doubleAt calls during sequential materialization.
+
+Benchmarks (go_suite/comparison2.jsonnet):
+- JDK 21 JMH 1.37 (-wi 3 -i 5 -f 1): 117.518 -> 23.004 ms/op (-80.4%, 5.11x)
+- Scala Native 0.5.14-SNAPSHOT Immix (n=15 interleaved):
+  108.963 -> 58.820 ms (-50.143 ms / -46.0%, 4.00x faster than jrsonnet 235.236 ms)
+- Parity: byte-exact match vs baseline and jrsonnet v0.5.0-pre98 (9500503 bytes).
+---
+ sjsonnet/src/sjsonnet/Evaluator.scala | 30 +++++++++++++++++++++++++--
+ 1 file changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Evaluator.scala b/sjsonnet/src/sjsonnet/Evaluator.scala
+index 7634858..f22ce5d 100644
+--- a/sjsonnet/src/sjsonnet/Evaluator.scala
++++ b/sjsonnet/src/sjsonnet/Evaluator.scala
+@@ -496,11 +496,35 @@ class Evaluator(
+       size: Int)
+       extends Val.PureIndexedArr(pos0, size) {
+     private val innerLen = inner.length
++    private var lastI = -1
++    private var curOuter = 0
++    private var curInner = -1
++    private var curOuterVal = outer.doubleAt(0)
+ 
+     protected def computeValue(i: Int): Val = {
++      if (i == lastI + 1) {
++        val nextInner = curInner + 1
++        if (nextInner < innerLen) {
++          curInner = nextInner
++          lastI = i
++          return body.eval(curOuterVal, inner.doubleAt(nextInner))
++        }
++        val nextOuter = curOuter + 1
++        curOuter = nextOuter
++        curInner = 0
++        val ov = outer.doubleAt(nextOuter)
++        curOuterVal = ov
++        lastI = i
++        return body.eval(ov, inner.doubleAt(0))
++      }
+       val outerIdx = i / innerLen
+       val innerIdx = i - outerIdx * innerLen
+-      body.eval(outer.doubleAt(outerIdx), inner.doubleAt(innerIdx))
++      val ov = outer.doubleAt(outerIdx)
++      curOuter = outerIdx
++      curInner = innerIdx
++      curOuterVal = ov
++      lastI = i
++      body.eval(ov, inner.doubleAt(innerIdx))
+     }
+   }
+ 
+@@ -722,7 +746,9 @@ class Evaluator(
+     })
+ 
+   private def isHoistSafeBuiltin(f: Val.Builtin): Boolean =
+-    f.staticSafe && f.functionName == "range"
++    // ArrayModule.Range sets staticSafe = false only to prevent StaticOptimizer from
++    // eagerly materializing the lazy RangeArr; hoisting it out of a comprehension loop is safe.
++    f.functionName == "range"
+ 
+   /**
+    * Fused scope-building + body evaluation: eliminates intermediate scope array allocation. Instead
+-- 
+2.39.5
