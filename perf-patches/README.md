@@ -1,7 +1,7 @@
 # sjsonnet Performance Patches (`p0-utf8-passthrough`)
 
 Base commit: `a29da84e5c2715515c4df781539409530a4c2c4d`
-HEAD: `4449095`
+HEAD: `53399e6`
 
 ## Patch Series
 
@@ -21,7 +21,7 @@ HEAD: `4449095`
 | 0012 | `02f8a39` | perf(evaluator): relax TwoForCompArr to non-immediate bodies using extendSimple |
 | 0013 | `c6076d1` | perf(val): add bounded ConcatView depth and O(1) ConcatView.reversed |
 | 0014 | `a1bc947` | perf(evaluator): share inline object key arrays via MemberList._cachedInlineKeys |
-| 0015–0017 | `4449095` | `0015-0017-combined-lazy-crypto-gzip.patch`: drop `libcrypto.so.3` & `libz.so.1` from `DT_NEEDED` via `LazyCrypto.scala` (OpenSSL `EVP_Digest` via `dlopen`) + `LazyGzip.scala` (zlib via `dlopen`). Zero hand-written crypto (`PureCrypto.scala` from intermediate `abd5a4c` is completely removed). |
+| 0016 | `53399e6` | `0016-lazy-gzip-only.patch`: net diff `a1bc947..53399e6`. Keeps `scala-native-crypto::0.4.0` (`java.security.MessageDigest`) for cross-platform hash support (both `PureCrypto` and `LazyCrypto` reverted). Keeps `LazyGzip.scala` (Linux-only `dlfcn.dlopen("libz.so.1", RTLD_LAZY)`); consider Linux-gating or reverting to `GZIPOutputStream` if cross-platform packaging is needed. |
 
 ## Apply
 
@@ -31,20 +31,11 @@ git am perf-patches/0001-*.patch perf-patches/0002-*.patch perf-patches/0003-*.p
   perf-patches/0007-*.patch perf-patches/0008-*.patch perf-patches/0009-*.patch \
   perf-patches/0010-*.patch perf-patches/0011-*.patch perf-patches/0012-*.patch \
   perf-patches/0013-*.patch perf-patches/0014-*.patch
-git apply perf-patches/0015-0017-combined-lazy-crypto-gzip.patch
+git apply perf-patches/0016-lazy-gzip-only.patch
 ```
 
-## Latest Scala Native Benchmarks (`4449095`, ReleaseFast, LTO.None, Immix, median of 15)
+## Notes
 
-- `DT_NEEDED`: `[libm.so.6, libc.so.6]` (multithreading OFF, 2,975 classes / 12,443 methods)
-- `-e 1` startup (same-run):
-  - `a1bc947` (`scala-native-crypto` + `libz`): `3.180 ms | 1,023 MF | 10,668 KB`
-  - `1ed1864` (`PureCrypto` + `LazyGzip`): `2.259 ms | 676 MF | 9,408 KB`
-  - `4449095` (`LazyCrypto` + `LazyGzip`): `2.269 ms | 673 MF | 9,392 KB` (`-28.6%` vs `a1bc947`)
-  - `jrsonnet v0.5.0-pre98`: `0.420 ms | 108 MF | 2,084 KB`
-- `jdk17_suite/hash.jsonnet` (same-run):
-  - `1ed1864` (`PureCrypto`): `15.793 ms | 1,548 MF | 12,944 KB`
-  - `a1bc947` (`scala-native-crypto`): `10.106 ms | 2,150 MF | 14,580 KB`
-  - `4449095` (`LazyCrypto` `EVP_Digest`): `9.231 ms | 2,079 MF | 13,672 KB` (`-41.5%` vs `PureCrypto`, `-8.7%` vs `a1bc947`)
-  - `jrsonnet v0.5.0-pre98`: `2.810 ms | 188 MF | 2,596 KB`
-- Full 51-case benchmark vs `jrsonnet v0.5.0-pre98`: **`26W / 25L`** (`51/51` byte-identical parity vs `a1bc947`, `80/80` parity vs OpenSSL `hashlib`).
+- `sjsonnet.native.3_3_9.compile` passes cleanly at `53399e6`.
+- Local `scala-native 0.5.14-SNAPSHOT` (`ReleaseFast`, `LTO.None`, `immix`, `LLVM_BIN=/usr/lib/llvm-16/bin`) hits an `ArrayIndexOutOfBoundsException` at `scala.scalanative.interflow.Eval.eval(Eval.scala:313)` when linking `scala-native-crypto` together with `LazyGzip.scala`.
+- Previous `a1bc947` (`scala-native-crypto` + `libz`) reference numbers on this machine: `-e 1` `3.180 ms | 1,023 MF | 10,668 KB`, `jdk17_suite/hash.jsonnet` `10.106 ms | 2,150 MF | 14,580 KB`.

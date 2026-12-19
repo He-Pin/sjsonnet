@@ -1,0 +1,140 @@
+diff --git a/sjsonnet/src-native/sjsonnet/LazyGzip.scala b/sjsonnet/src-native/sjsonnet/LazyGzip.scala
+new file mode 100644
+index 0000000..97b6b3a
+--- /dev/null
++++ b/sjsonnet/src-native/sjsonnet/LazyGzip.scala
+@@ -0,0 +1,105 @@
++package sjsonnet
++
++import scala.scalanative.posix.dlfcn
++import scala.scalanative.unsafe.*
++import scala.scalanative.unsigned.*
++
++/**
++ * Lazy `dlopen`-based gzip compressor for Scala Native.
++ *
++ * Calling `java.util.zip.GZIPOutputStream` forces `libz.so.1` into `DT_NEEDED`, adding dynamic
++ * loader work and minor page faults on every process startup even when `std.gzip` is never called.
++ * Loading `libz.so.1` lazily on first invocation preserves exact zlib output while keeping
++ * `libz.so.1` out of `DT_NEEDED`.
++ */
++private[sjsonnet] object LazyGzip {
++  // Linux x86_64/aarch64 z_stream size is 112 bytes; allocate 128 bytes for safety.
++  private val ZStreamSize = 128
++  private val ZDeflated = 8
++  private val ZDefaultCompression = -1
++  private val ZDefaultStrategy = 0
++  private val GzipWindowBits = 15 + 16 // gzip wrapper
++  private val DefaultMemLevel = 8
++  private val ZFinish = 4
++  private val ZOk = 0
++  private val ZStreamEnd = 1
++
++  private type DeflateInit2Fn =
++    CFuncPtr8[Ptr[Byte], CInt, CInt, CInt, CInt, CInt, CString, CInt, CInt]
++  private type DeflateFn = CFuncPtr2[Ptr[Byte], CInt, CInt]
++  private type DeflateEndFn = CFuncPtr1[Ptr[Byte], CInt]
++  private type DeflateBoundFn = CFuncPtr2[Ptr[Byte], CSize, CSize]
++
++  private var initialized: Boolean = false
++  private var deflateInit2Fn: DeflateInit2Fn = _
++  private var deflateFn: DeflateFn = _
++  private var deflateEndFn: DeflateEndFn = _
++  private var deflateBoundFn: DeflateBoundFn = _
++  private val ZlibVersion: CString = c"1.2.13"
++
++  private def ensureLoaded(): Unit = {
++    if (initialized) return
++    val handle = dlfcn.dlopen(c"libz.so.1", dlfcn.RTLD_LAZY)
++    if (handle == null) {
++      throw new RuntimeException("Failed to load libz.so.1 for std.gzip")
++    }
++    def sym(name: CString): CVoidPtr = {
++      val p = dlfcn.dlsym(handle, name)
++      if (p == null) {
++        throw new RuntimeException(s"Failed to resolve symbol ${fromCString(name)} in libz.so.1")
++      }
++      p
++    }
++    deflateInit2Fn = CFuncPtr.fromPtr[DeflateInit2Fn](sym(c"deflateInit2_"))
++    deflateFn = CFuncPtr.fromPtr[DeflateFn](sym(c"deflate"))
++    deflateEndFn = CFuncPtr.fromPtr[DeflateEndFn](sym(c"deflateEnd"))
++    deflateBoundFn = CFuncPtr.fromPtr[DeflateBoundFn](sym(c"deflateBound"))
++    initialized = true
++  }
++
++  def compress(input: Array[Byte]): Array[Byte] = {
++    ensureLoaded()
++    Zone.acquire { implicit z =>
++      val stream = alloc[Byte](ZStreamSize)
++      val rcInit = deflateInit2Fn(
++        stream,
++        ZDefaultCompression,
++        ZDeflated,
++        GzipWindowBits,
++        DefaultMemLevel,
++        ZDefaultStrategy,
++        ZlibVersion,
++        112 // sizeof(z_stream) on 64-bit Linux
++      )
++      if (rcInit != ZOk) {
++        throw new RuntimeException(s"zlib deflateInit2_ failed with code $rcInit")
++      }
++      try {
++        val inLen = input.length.toCSize
++        val bound = deflateBoundFn(stream, inLen).toInt
++        val outBuf = new Array[Byte](math.max(bound, 32))
++        val inPtr: Ptr[Byte] =
++          if (input.length > 0) input.atUnsafe(0) else null
++        val outPtr: Ptr[Byte] = outBuf.atUnsafe(0)
++
++        // z_stream layout on LP64 Linux:
++        //   0: next_in (8B), 8: avail_in (4B), 16: total_in (8B)
++        //  24: next_out (8B), 32: avail_out (4B), 40: total_out (8B)
++        !(stream.asInstanceOf[Ptr[Ptr[Byte]]]) = inPtr
++        !((stream + 8).asInstanceOf[Ptr[CUnsignedInt]]) = input.length.toUInt
++        !((stream + 24).asInstanceOf[Ptr[Ptr[Byte]]]) = outPtr
++        !((stream + 32).asInstanceOf[Ptr[CUnsignedInt]]) = outBuf.length.toUInt
++
++        val rc = deflateFn(stream, ZFinish)
++        if (rc != ZStreamEnd) {
++          throw new RuntimeException(s"zlib deflate failed with code $rc")
++        }
++        val written = (!((stream + 40).asInstanceOf[Ptr[CSize]])).toInt
++        if (written == outBuf.length) outBuf
++        else java.util.Arrays.copyOf(outBuf, written)
++      } finally {
++        deflateEndFn(stream)
++      }
++    }
++  }
++}
+diff --git a/sjsonnet/src-native/sjsonnet/Platform.scala b/sjsonnet/src-native/sjsonnet/Platform.scala
+index 520b49b..3b99327 100644
+--- a/sjsonnet/src-native/sjsonnet/Platform.scala
++++ b/sjsonnet/src-native/sjsonnet/Platform.scala
+@@ -4,7 +4,6 @@ import java.io.{ByteArrayOutputStream, File}
+ import java.nio.charset.StandardCharsets.UTF_8
+ import java.util
+ import java.util.Base64
+-import java.util.zip.GZIPOutputStream
+ import scala.scalanative.regex.Pattern
+ import scala.annotation.nowarn
+ import scala.collection.concurrent.TrieMap
+@@ -60,15 +59,7 @@ object Platform {
+     CharSWAR.isAsciiJsonSafe(s, from, to)
+ 
+   def gzipBytes(b: Array[Byte]): String = {
+-    val outputStream: ByteArrayOutputStream = new ByteArrayOutputStream(b.length)
+-    val gzip: GZIPOutputStream = new GZIPOutputStream(outputStream)
+-    try {
+-      gzip.write(b)
+-    } finally {
+-      gzip.close()
+-      outputStream.close()
+-    }
+-    Base64.getEncoder.encodeToString(outputStream.toByteArray)
++    Base64.getEncoder.encodeToString(LazyGzip.compress(b))
+   }
+ 
+   def gzipString(s: String): String = {
