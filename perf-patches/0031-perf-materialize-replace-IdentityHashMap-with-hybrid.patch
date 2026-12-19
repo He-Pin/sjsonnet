@@ -1,0 +1,110 @@
+From 704e67a434364cc6be6bc9700f8c566c141ef570 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 22:26:10 +0000
+Subject: [PATCH] perf(materialize): replace IdentityHashMap with hybrid LIFO
+ stack for cycle tracking
+
+Use a 16-slot flat array stack for shallow container nesting in
+MaterializeContext.enterContainer/exitContainer, spilling lazily to
+IdentityHashMap only at depth >= 16. Eliminates per-container
+identityHashCode, table probing, and closeDeletion shifting across
+all JSON/materialization paths while keeping strict LIFO cycle checks.
+
+Benchmarks (vs 6f40c22):
+- JDK 21 JMH 1.37 RegressionBenchmark:
+  - cpp_suite/bench.02.jsonnet: 48.656 -> 37.634 ms/op (-22.7%)
+  - cpp_suite/realistic2.jsonnet: 49.906 -> 43.555 ms/op (-12.7%)
+- Scala Native 0.5.14-SNAPSHOT Immix (interleaved n=25):
+  - cpp_suite/realistic2.jsonnet: 176.898 -> 172.308 ms (-4.590 ms, -2.59%)
+  - cpp_suite/bench.02.jsonnet: 77.677 -> 76.075 ms (-1.602 ms, -2.06%)
+- Full 51-case scoreboard vs jrsonnet v0.5.0-pre98 (median of 15):
+  - Total SN wall-clock: 948.0 -> 932.2 ms (-15.8 ms; 0.373x JR 2501.4 ms)
+  - Wall-clock: 25W/26L | Net: 46W/5L (was 42W/9L) | Parity: 50/51
+---
+ sjsonnet/src/sjsonnet/Materializer.scala | 66 +++++++++++++++++++++---
+ 1 file changed, 59 insertions(+), 7 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Materializer.scala b/sjsonnet/src/sjsonnet/Materializer.scala
+index d464a02..6d1b6ca 100644
+--- a/sjsonnet/src/sjsonnet/Materializer.scala
++++ b/sjsonnet/src/sjsonnet/Materializer.scala
+@@ -1031,18 +1031,70 @@ object Materializer extends Materializer {
+       val recursiveDepthLimit: Int,
+       val maxDepth: Int) {
+ 
+-    // Tracks containers currently being materialized on the current path (entry → exit).
++    // Tracks containers currently being materialized on the current path (strictly LIFO entry → exit).
+     // Uses identity equality so shared but acyclic arrays/objects can still be materialized
+     // independently, while true cycles fail before recursive output grows without bound.
+-    val visitedContainers: java.util.IdentityHashMap[Val, java.lang.Boolean] =
+-      new java.util.IdentityHashMap[Val, java.lang.Boolean]()
++    // Fast path: flat array scan for shallow nesting (< 16), avoiding IdentityHashMap hashing,
++    // allocation, and closeDeletion shifting on the dominant case. Spills to IdentityHashMap
++    // when depth reaches 16.
++    private val activeStack: Array[Val] = new Array[Val](16)
++    private var activeDepth: Int = 0
++    private var overflowContainers: java.util.IdentityHashMap[Val, java.lang.Boolean] = null
+ 
+     /** Returns true if `container` was NOT already being materialized (safe to proceed). */
+-    @inline def enterContainer(container: Val): Boolean =
+-      visitedContainers.put(container, java.lang.Boolean.TRUE) eq null
++    @inline def enterContainer(container: Val): Boolean = {
++      val map = overflowContainers
++      if (map == null) {
++        val d = activeDepth
++        if (d < 16) {
++          val st = activeStack
++          var i = 0
++          while (i < d) {
++            if (st(i) eq container) return false
++            i += 1
++          }
++          st(d) = container
++          activeDepth = d + 1
++          true
++        } else {
++          enterContainerOverflow(container)
++        }
++      } else {
++        if (map.put(container, java.lang.Boolean.TRUE) eq null) {
++          activeDepth += 1
++          true
++        } else false
++      }
++    }
++
++    private def enterContainerOverflow(container: Val): Boolean = {
++      val map = new java.util.IdentityHashMap[Val, java.lang.Boolean](64)
++      val st = activeStack
++      val d = activeDepth
++      var i = 0
++      while (i < d) {
++        map.put(st(i), java.lang.Boolean.TRUE)
++        st(i) = null
++        i += 1
++      }
++      overflowContainers = map
++      if (map.put(container, java.lang.Boolean.TRUE) eq null) {
++        activeDepth = d + 1
++        true
++      } else false
++    }
+ 
+-    @inline def exitContainer(container: Val): Unit =
+-      visitedContainers.remove(container)
++    @inline def exitContainer(container: Val): Unit = {
++      val d = activeDepth - 1
++      activeDepth = d
++      val map = overflowContainers
++      if (map == null) {
++        activeStack(d) = null
++      } else {
++        map.remove(container)
++        if (d == 0) overflowContainers = null
++      }
++    }
+   }
+ 
+   private[sjsonnet] object MaterializeContext {
+-- 
+2.39.5
