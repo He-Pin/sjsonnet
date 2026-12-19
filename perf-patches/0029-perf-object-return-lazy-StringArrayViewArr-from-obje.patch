@@ -1,0 +1,100 @@
+From bf4ce88a60754f891a7b9c77665a07cf153f86ce Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 21:51:57 +0000
+Subject: [PATCH] perf(object): return lazy StringArrayViewArr from
+ objectFields/All/Ex
+
+std.objectFields, std.objectFieldsAll, and std.objectFieldsEx previously
+allocated a fresh Array[Eval](keys.length) and keys.length Val.Str wrappers
+on every call, even when the caller only inspects length or indexes a few
+elements (e.g. 2M Val.Str allocations in repeated reflection loops).
+
+Return a tiny zero-copy StringArrayViewArr (extending Val.PureIndexedArr)
+over the immutable cached key array from Val.Obj.
+
+Benchmarks:
+- json_import_object_fields_repeat.jsonnet:
+  - JDK 21 JMH 1.37 (-wi 3 -i 5 -f 1): 36.279 -> 21.762 ms/op (-40.0%)
+  - Scala Native 0.5.14-SNAPSHOT Immix (n=21 interleaved):
+    88.017 -> 48.334 ms (-39.683 ms / -45.1%, 0.233x vs jrsonnet 207.729 ms)
+- json_import_object_fields_all_repeat.jsonnet:
+  - JDK 21 JMH 1.37 (-wi 3 -i 5 -f 1): 34.945 -> 21.189 ms/op (-39.4%)
+  - Scala Native 0.5.14-SNAPSHOT Immix (n=21 interleaved):
+    87.020 -> 48.968 ms (-38.051 ms / -43.7%, 0.235x vs jrsonnet 208.783 ms)
+- json_import_object_has.jsonnet (Native n=21): 84.425 -> 84.326 ms (-0.1%)
+- Parity: byte-exact match vs baseline and jrsonnet v0.5.0-pre98 on all 3.
+---
+ .../src/sjsonnet/stdlib/ObjectModule.scala    | 37 ++++++++-----------
+ 1 file changed, 16 insertions(+), 21 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/stdlib/ObjectModule.scala b/sjsonnet/src/sjsonnet/stdlib/ObjectModule.scala
+index 7d027aa..bbb9087 100644
+--- a/sjsonnet/src/sjsonnet/stdlib/ObjectModule.scala
++++ b/sjsonnet/src/sjsonnet/stdlib/ObjectModule.scala
+@@ -81,13 +81,8 @@ object ObjectModule extends AbstractFunctionModule {
+   private object ObjectFields extends Val.Builtin1("objectFields", "o") {
+     def evalRhs(o: Eval, ev: EvalScope, pos: Position): Val = {
+       val keys = getVisibleKeys(ev, o.value.asObj)
+-      val result = new Array[Eval](keys.length)
+-      var i = 0
+-      while (i < keys.length) {
+-        result(i) = Val.Str(pos, keys(i))
+-        i += 1
+-      }
+-      Val.Arr(pos, result)
++      if (keys.length == 0) Val.Arr(pos, Val.Arr.EMPTY_EVAL_ARRAY)
++      else new StringArrayViewArr(pos, keys)
+     }
+   }
+ 
+@@ -101,13 +96,8 @@ object ObjectModule extends AbstractFunctionModule {
+   private object ObjectFieldsAll extends Val.Builtin1("objectFieldsAll", "o") {
+     def evalRhs(o: Eval, ev: EvalScope, pos: Position): Val = {
+       val keys = getAllKeys(ev, o.value.asObj)
+-      val result = new Array[Eval](keys.length)
+-      var i = 0
+-      while (i < keys.length) {
+-        result(i) = Val.Str(pos, keys(i))
+-        i += 1
+-      }
+-      Val.Arr(pos, result)
++      if (keys.length == 0) Val.Arr(pos, Val.Arr.EMPTY_EVAL_ARRAY)
++      else new StringArrayViewArr(pos, keys)
+     }
+   }
+ 
+@@ -116,13 +106,8 @@ object ObjectModule extends AbstractFunctionModule {
+       val keys =
+         if (incHidden.value.asBoolean) getAllKeys(ev, o.value.asObj)
+         else getVisibleKeys(ev, o.value.asObj)
+-      val result = new Array[Eval](keys.length)
+-      var i = 0
+-      while (i < keys.length) {
+-        result(i) = Val.Str(pos, keys(i))
+-        i += 1
+-      }
+-      Val.Arr(pos, result)
++      if (keys.length == 0) Val.Arr(pos, Val.Arr.EMPTY_EVAL_ARRAY)
++      else new StringArrayViewArr(pos, keys)
+     }
+   }
+ 
+@@ -299,6 +284,16 @@ object ObjectModule extends AbstractFunctionModule {
+       keys: Array[String]): Val.Arr =
+     new ObjectValuesArr(pos, v1, keys, ev)
+ 
++  /**
++   * Zero-copy lazy array view over an immutable cached key array (from visibleKeyNames /
++   * sortedVisibleKeyNames / allKeyNames / sortedAllKeyNames). Avoids allocating an Array[Eval]
++   * and per-key Val.Str wrappers on every std.objectFields* call.
++   */
++  private final class StringArrayViewArr(pos0: Position, private val keys: Array[String])
++      extends Val.PureIndexedArr(pos0, keys.length) {
++    protected def computeValue(i: Int): Val = Val.Str(pos0, keys(i))
++  }
++
+   private final class ObjectValuesArr(
+       pos0: Position,
+       private val source: Val.Obj,
+-- 
+2.39.5
