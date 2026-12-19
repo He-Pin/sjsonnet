@@ -1,0 +1,111 @@
+From 86a216fb21a12f46d037ef817c4b065003e94ff7 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 16:17:38 +0000
+Subject: [PATCH] perf(set): add monomorphic Val.Num fast path to setInter
+
+Mirror the monomorphic Val.Num merge loop from setUnionDefaultKeyF and
+setDiffDefaultKeyF into setInterDefaultKeyF: keep unboxed Double cursors
+in registers and store already-forced Val elements instead of raw Eval
+wrappers, falling back to compareDefaultSetKeys on any non-Num element
+or NaN.
+
+JDK 21 JMH 1.37 (RegressionBenchmark.main, -wi 5 -w 1s -i 10 -r 1s -f 1):
+- sjsonnet_suite/setInter.jsonnet: 0.099 +/- 0.012 -> 0.097 +/- 0.011 ms/op (-2.0%)
+
+Scala Native 0.5.14-SNAPSHOT (ReleaseFast, LTO.None, Immix, interleaved median of 35):
+- sjsonnet_suite/setInter.jsonnet: 3.608 -> 3.540 ms (-0.068 ms, -1.9%, 1082 -> 1081 MF)
+- sjsonnet_suite/setUnion.jsonnet: 4.271 -> 4.187 ms (-0.084 ms, 1.07x vs JR 3.910 ms)
+- sjsonnet_suite/setDiff.jsonnet:  3.822 -> 3.792 ms (-0.030 ms, 1.93x vs JR 1.961 ms)
+
+Parity: byte-identical output on setInter.jsonnet.
+---
+ sjsonnet/src/sjsonnet/stdlib/SetModule.scala | 59 +++++++++++++++++---
+ 1 file changed, 50 insertions(+), 9 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/stdlib/SetModule.scala b/sjsonnet/src/sjsonnet/stdlib/SetModule.scala
+index 375a480..0940dfc 100644
+--- a/sjsonnet/src/sjsonnet/stdlib/SetModule.scala
++++ b/sjsonnet/src/sjsonnet/stdlib/SetModule.scala
+@@ -219,30 +219,71 @@ object SetModule extends AbstractFunctionModule {
+       ev: EvalScope,
+       a: Array[? <: Eval],
+       b: Array[? <: Eval]): Val.Arr = {
+-    if (a.isEmpty || b.isEmpty) return Val.Arr(pos, Array.empty[Eval])
++    val aLen = a.length
++    val bLen = b.length
++    if (aLen == 0 || bLen == 0) return Val.Arr(pos, Array.empty[Eval])
+ 
+-    val out = new Array[Eval](math.min(a.length, b.length))
++    val out = new Array[Eval](math.min(aLen, bLen))
+ 
+     var outLen = 0
+     var idxA = 0
+     var idxB = 0
+-    var elemA = a(idxA).value
+-    var elemB = b(idxB).value
++    var elemA = a(0).value
++    var elemB = b(0).value
++
++    // Monomorphic Val.Num fast path: keep unboxed doubles in registers and store forced Val
++    if (elemA.isInstanceOf[Val.Num] && elemB.isInstanceOf[Val.Num]) {
++      var da = elemA.asInstanceOf[Val.Num].asDouble
++      var db = elemB.asInstanceOf[Val.Num].asDouble
++      var numFast = true
++      while (numFast && idxA < aLen && idxB < bLen) {
++        if (da < db) {
++          idxA += 1
++          if (idxA < aLen) {
++            elemA = a(idxA).value
++            if (elemA.isInstanceOf[Val.Num]) da = elemA.asInstanceOf[Val.Num].asDouble
++            else numFast = false
++          }
++        } else if (da > db) {
++          idxB += 1
++          if (idxB < bLen) {
++            elemB = b(idxB).value
++            if (elemB.isInstanceOf[Val.Num]) db = elemB.asInstanceOf[Val.Num].asDouble
++            else numFast = false
++          }
++        } else if (da == db) {
++          out(outLen) = elemA
++          outLen += 1
++          idxA += 1
++          idxB += 1
++          if (idxA < aLen && idxB < bLen) {
++            elemA = a(idxA).value
++            elemB = b(idxB).value
++            if (elemA.isInstanceOf[Val.Num] && elemB.isInstanceOf[Val.Num]) {
++              da = elemA.asInstanceOf[Val.Num].asDouble
++              db = elemB.asInstanceOf[Val.Num].asDouble
++            } else numFast = false
++          }
++        } else {
++          numFast = false
++        }
++      }
++    }
+ 
+-    while (idxA < a.length && idxB < b.length) {
++    while (idxA < aLen && idxB < bLen) {
+       val cmp = compareDefaultSetKeys(ev, elemA, elemB)
+       if (cmp < 0) {
+         idxA += 1
+-        if (idxA < a.length) elemA = a(idxA).value
++        if (idxA < aLen) elemA = a(idxA).value
+       } else if (cmp > 0) {
+         idxB += 1
+-        if (idxB < b.length) elemB = b(idxB).value
++        if (idxB < bLen) elemB = b(idxB).value
+       } else {
+-        out(outLen) = a(idxA)
++        out(outLen) = elemA
+         outLen += 1
+         idxA += 1
+         idxB += 1
+-        if (idxA < a.length && idxB < b.length) {
++        if (idxA < aLen && idxB < bLen) {
+           elemA = a(idxA).value
+           elemB = b(idxB).value
+         }
+-- 
+2.39.5
