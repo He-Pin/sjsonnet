@@ -1,0 +1,97 @@
+From 7ad8254ab8c8f2220a9b01704e2edb8821eab3aa Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 07:18:34 +0000
+Subject: [PATCH 2/3] perf(evaluator): eliminate Tuple2 allocation in OP_+ fast
+ path with outlined slowPlus
+
+---
+ sjsonnet/src/sjsonnet/Evaluator.scala | 67 ++++++++++++++++++++-------
+ 1 file changed, 49 insertions(+), 18 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Evaluator.scala b/sjsonnet/src/sjsonnet/Evaluator.scala
+index 800541c..0ec170f 100644
+--- a/sjsonnet/src/sjsonnet/Evaluator.scala
++++ b/sjsonnet/src/sjsonnet/Evaluator.scala
+@@ -1400,24 +1400,22 @@ class Evaluator(
+       case Expr.BinaryOp.OP_+ =>
+         val l = visitExpr(e.lhs)
+         val r = visitExpr(e.rhs)
+-        (l, r) match {
+-          case (Val.Num(_, l), Val.Num(_, r)) =>
+-            val result = l + r
+-            if (result.isNaN) Error.fail("Not a number", pos)
+-            if (result.isInfinite) Error.fail("Overflow", pos)
+-            Val.cachedNum(pos, result)
+-          case (l: Val.Str, r: Val.Str) => Val.Str.concat(pos, l, r)
+-          case (n: Val.Num, r: Val.Str) =>
+-            Val.Str.concat(pos, Val.Str(pos, RenderUtils.renderDouble(n.asDouble)), r)
+-          case (l: Val.Str, n: Val.Num) =>
+-            Val.Str.concat(pos, l, Val.Str(pos, RenderUtils.renderDouble(n.asDouble)))
+-          case (l: Val.Str, r) =>
+-            Val.Str.concat(pos, l, Val.Str(pos, Materializer.stringify(r)))
+-          case (l, r: Val.Str) =>
+-            Val.Str.concat(pos, Val.Str(pos, Materializer.stringify(l)), r)
+-          case (l: Val.Obj, r: Val.Obj) => r.addSuper(pos, l)
+-          case (l: Val.Arr, r: Val.Arr) => l.concat(pos, r)
+-          case _                        => failBinOp(l, e.op, r, pos)
++        l match {
++          case Val.Num(_, ld) =>
++            r match {
++              case Val.Num(_, rd) =>
++                val result = ld + rd
++                if (result.isNaN) Error.fail("Not a number", pos)
++                if (result.isInfinite) Error.fail("Overflow", pos)
++                Val.cachedNum(pos, result)
++              case _ => slowPlus(l, r, e.op, pos)
++            }
++          case ls: Val.Str =>
++            r match {
++              case rs: Val.Str => Val.Str.concat(pos, ls, rs)
++              case _           => slowPlus(l, r, e.op, pos)
++            }
++          case _ => slowPlus(l, r, e.op, pos)
+         }
+ 
+       // Shift ops: pure numeric with safe-integer range check
+@@ -1584,6 +1582,39 @@ class Evaluator(
+     }
+   }
+ 
++  private def slowPlus(l: Val, r: Val, op: Int, pos: Position): Val.Literal = l match {
++    case n: Val.Num =>
++      r match {
++        case rs: Val.Str =>
++          Val.Str.concat(pos, Val.Str(pos, RenderUtils.renderDouble(n.asDouble)), rs)
++        case _ => failBinOp(l, op, r, pos)
++      }
++    case ls: Val.Str =>
++      r match {
++        case rn: Val.Num =>
++          Val.Str.concat(pos, ls, Val.Str(pos, RenderUtils.renderDouble(rn.asDouble)))
++        case _ =>
++          Val.Str.concat(pos, ls, Val.Str(pos, Materializer.stringify(r)))
++      }
++    case lo: Val.Obj =>
++      r match {
++        case ro: Val.Obj => ro.addSuper(pos, lo)
++        case rs: Val.Str => Val.Str.concat(pos, Val.Str(pos, Materializer.stringify(lo)), rs)
++        case _           => failBinOp(l, op, r, pos)
++      }
++    case la: Val.Arr =>
++      r match {
++        case ra: Val.Arr => la.concat(pos, ra)
++        case rs: Val.Str => Val.Str.concat(pos, Val.Str(pos, Materializer.stringify(la)), rs)
++        case _           => failBinOp(l, op, r, pos)
++      }
++    case _ =>
++      r match {
++        case rs: Val.Str => Val.Str.concat(pos, Val.Str(pos, Materializer.stringify(l)), rs)
++        case _           => failBinOp(l, op, r, pos)
++      }
++  }
++
+   @inline private def failBinOp(l: Val, op: Int, r: Val, pos: Position): Nothing =
+     Error.fail(
+       s"Unknown binary operation: ${l.prettyName} ${Expr.BinaryOp.name(op)} ${r.prettyName}",
+-- 
+2.39.5

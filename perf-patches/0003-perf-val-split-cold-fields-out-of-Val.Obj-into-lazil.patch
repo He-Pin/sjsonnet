@@ -1,0 +1,171 @@
+From 2ae768dec7bbaee0e56c228f7b4e3e8d7f00967d Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 08:04:06 +0000
+Subject: [PATCH 3/3] perf(val): split cold fields out of Val.Obj into
+ lazily-allocated Obj.Cold
+
+---
+ sjsonnet/src/sjsonnet/Val.scala | 78 ++++++++++++++++++++++++---------
+ 1 file changed, 57 insertions(+), 21 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Val.scala b/sjsonnet/src/sjsonnet/Val.scala
+index 87d7330..9156b4a 100644
+--- a/sjsonnet/src/sjsonnet/Val.scala
++++ b/sjsonnet/src/sjsonnet/Val.scala
+@@ -1828,6 +1828,20 @@ object Val {
+      */
+     private[sjsonnet] final val InlineScanMax = 8
+ 
++    /**
++     * Cold fields split out of [[Obj]] to shrink every instance by 5 reference slots
++     * (-40B on 64-bit Scala Native, -20B on JVM compressed oops). Allocated lazily only
++     * when an object actually has asserts, >2 cached values, `allKeys`, `excludedKeys`,
++     * or lazily computed sorted key arrays.
++     */
++    private[sjsonnet] final class Cold(
++        var triggerAsserts: (Val.Obj, Val.Obj) => Unit = null,
++        var valueCache: util.HashMap[Any, Val] = null,
++        var allKeys: util.LinkedHashMap[String, java.lang.Boolean] = null,
++        var excludedKeys: java.util.Set[String] = null,
++        @volatile var sortedVisibleKeyNames: Array[String] = null,
++        @volatile var sortedAllKeyNames: Array[String] = null)
++
+     /**
+      * @param add
+      *   whether this field was defined the "+:", "+::" or "+:::" separators, corresponding to the
+@@ -1933,11 +1947,11 @@ object Val {
+       var pos: Position,
+       @volatile private var value0: util.LinkedHashMap[String, Obj.Member],
+       private val static: Boolean,
+-      private val triggerAsserts: (Val.Obj, Val.Obj) => Unit,
++      triggerAsserts0: (Val.Obj, Val.Obj) => Unit,
+       `super`: Obj,
+-      private var valueCache: util.HashMap[Any, Val] = null,
+-      private var allKeys: util.LinkedHashMap[String, java.lang.Boolean] = null,
+-      private val excludedKeys: java.util.Set[String] = null,
++      valueCache0: util.HashMap[Any, Val] = null,
++      allKeys0: util.LinkedHashMap[String, java.lang.Boolean] = null,
++      excludedKeys0: java.util.Set[String] = null,
+       private val singleFieldKey: String = null,
+       private val singleFieldMember: Obj.Member = null,
+       private val inlineFieldKeys: Array[String] = null,
+@@ -1946,11 +1960,32 @@ object Val {
+       with Expr.ObjBody {
+     private[sjsonnet] def valTag: Byte = TAG_OBJ
+     private var asserting: Boolean = false
++    private var _cold: Obj.Cold =
++      if (triggerAsserts0 != null || valueCache0 != null || allKeys0 != null || excludedKeys0 != null)
++        new Obj.Cold(triggerAsserts0, valueCache0, allKeys0, excludedKeys0)
++      else null
++    @inline private def ensureCold: Obj.Cold = {
++      var c = _cold
++      if (c == null) { c = new Obj.Cold(); _cold = c }
++      c
++    }
++    @inline private def triggerAsserts: (Val.Obj, Val.Obj) => Unit = {
++      val c = _cold; if (c == null) null else c.triggerAsserts
++    }
++    @inline private def valueCache: util.HashMap[Any, Val] = {
++      val c = _cold; if (c == null) null else c.valueCache
++    }
++    @inline private def allKeys: util.LinkedHashMap[String, java.lang.Boolean] = {
++      val c = _cold; if (c == null) null else c.allKeys
++    }
++    @inline private def excludedKeys: java.util.Set[String] = {
++      val c = _cold; if (c == null) null else c.excludedKeys
++    }
+     // Pre-computed flag: true if this object or any super has assert statements.
+     // Computed O(1) at construction from the super chain (super is already constructed).
+     // Allows skipping the triggerAllAsserts super-chain walk for assert-free objects.
+     private val hasAnyAsserts: Boolean =
+-      triggerAsserts != null || (`super` != null && `super`.hasAnyAsserts)
++      triggerAsserts0 != null || (`super` != null && `super`.hasAnyAsserts)
+ 
+     // Inline value cache: avoids HashMap allocation for objects with ≤2 cached fields.
+     // For bench.02 (object fibonacci), this eliminates ~242K HashMap allocations (~37MB).
+@@ -1964,12 +1999,13 @@ object Val {
+       if (ck1 == null) { ck1 = key; cv1 = v }
+       else if (ck2 == null) { ck2 = key; cv2 = v }
+       else {
+-        if (valueCache == null) {
++        val c = ensureCold
++        if (c.valueCache == null) {
+           val ds = Obj.currentDebugStats
+           if (ds != null) ds.valueCacheOverflows += 1
+-          valueCache = new util.HashMap[Any, Val]()
++          c.valueCache = new util.HashMap[Any, Val]()
+         }
+-        valueCache.put(key, v)
++        c.valueCache.put(key, v)
+       }
+     }
+ 
+@@ -2001,23 +2037,22 @@ object Val {
+      */
+     private[sjsonnet] var _sortedInlineOrder: Array[Int] = null
+ 
+-    @volatile private[sjsonnet] var _sortedVisibleKeyNames: Array[String] = null
+-    @volatile private[sjsonnet] var _sortedAllKeyNames: Array[String] = null
+-
+     /** Returns a shared read-only sorted key array. Callers must not mutate it. */
+     private[sjsonnet] def sortedVisibleKeyNames: Array[String] = {
+-      var r = _sortedVisibleKeyNames
++      val c = _cold
++      var r = if (c == null) null else c.sortedVisibleKeyNames
+       if (r == null) {
+         r = visibleKeyNames.clone()
+         Util.sortStringsByCodepointInPlace(r)
+-        _sortedVisibleKeyNames = r
++        ensureCold.sortedVisibleKeyNames = r
+       }
+       r
+     }
+ 
+     /** Returns a shared read-only sorted key array. Callers must not mutate it. */
+     private[sjsonnet] def sortedAllKeyNames: Array[String] = {
+-      var r = _sortedAllKeyNames
++      val c = _cold
++      var r = if (c == null) null else c.sortedAllKeyNames
+       if (r == null) {
+         r =
+           if (static) sortedVisibleKeyNames
+@@ -2026,7 +2061,7 @@ object Val {
+             Util.sortStringsByCodepointInPlace(keys)
+             keys
+           }
+-        _sortedAllKeyNames = r
++        ensureCold.sortedAllKeyNames = r
+       }
+       r
+     }
+@@ -2314,13 +2349,14 @@ object Val {
+      * map is shared and must not be mutated by callers.
+      */
+     private[sjsonnet] def getAllKeys: util.LinkedHashMap[String, java.lang.Boolean] = {
+-      if (allKeys == null) {
+-        val allKeys = new util.LinkedHashMap[String, java.lang.Boolean]
+-        gatherKeys(allKeys)
++      var ak = allKeys
++      if (ak == null) {
++        ak = new util.LinkedHashMap[String, java.lang.Boolean]
++        gatherKeys(ak)
+         // Only assign to field after initialization is complete to allow unsynchronized multi-threaded use:
+-        this.allKeys = allKeys
++        ensureCold.allKeys = ak
+       }
+-      allKeys
++      ak
+     }
+ 
+     @inline def hasKeys: Boolean = {
+@@ -2439,7 +2475,7 @@ object Val {
+ 
+     def value(k: String, pos: Position, self: Obj = this)(implicit evaluator: EvalScope): Val = {
+       if (static) {
+-        valueCache.get(k) match {
++        val vc = valueCache; vc.get(k) match {
+           case null => Error.fail("Field does not exist: " + k, pos)
+           case x    => x
+         }
+-- 
+2.39.5
