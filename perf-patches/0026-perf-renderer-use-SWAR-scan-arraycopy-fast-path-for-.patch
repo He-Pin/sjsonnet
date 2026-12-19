@@ -1,0 +1,118 @@
+From d3266ef2b2f7a252098a704e1cffb37693abf431 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 21:19:30 +0000
+Subject: [PATCH] perf(renderer): use SWAR scan + arraycopy fast path for large
+ ASCII strings with escapes
+
+In BaseByteRenderer, strings >= 128 chars containing escapes (such as
+multi-line templates with newlines) previously bailed out to the
+per-character appendEscapedString loop and allocated only len + 2 bytes,
+triggering a near-end buffer reallocation.
+
+Now encode strings >= 128 chars as UTF-8 once; when bytes.length == str.length
+(proving strict 7-bit ASCII, so no multi-byte UTF-8 or C1 controls 0x80..0x9F),
+escape them in a single pass via CharSWAR.findFirstEscapeChar (8-byte SWAR)
+and System.arraycopy with modest initial headroom (min(bLen >>> 4, 65536)).
+Falls back to appendEscapedString for non-ASCII inputs.
+
+Benchmarks (cpp_suite/large_string_template.jsonnet):
+- JDK 21 JMH 1.37 (-wi 5 -i 10 -f 1): 2.382 -> 2.301 ms/op (-3.4%)
+- Scala Native 0.5.14-SNAPSHOT Immix (n=51 interleaved):
+  6.795 -> 6.323 ms (-0.472 ms / -6.9%), closing net gap vs jrsonnet
+  v0.5.0-pre98 to +0.004 ms (3.156 vs 3.152 ms).
+- Parity: byte-exact match vs baseline and jrsonnet (549674 bytes).
+---
+ sjsonnet/src/sjsonnet/BaseByteRenderer.scala | 71 ++++++++++++++++++++
+ 1 file changed, 71 insertions(+)
+
+diff --git a/sjsonnet/src/sjsonnet/BaseByteRenderer.scala b/sjsonnet/src/sjsonnet/BaseByteRenderer.scala
+index 5be09c5..1214aab 100644
+--- a/sjsonnet/src/sjsonnet/BaseByteRenderer.scala
++++ b/sjsonnet/src/sjsonnet/BaseByteRenderer.scala
+@@ -290,6 +290,15 @@ class BaseByteRenderer[T <: java.io.OutputStream](
+       renderAsciiSafeString(str)
+       return
+     }
++    if (str.length >= 128) {
++      val bytes = str.getBytes(java.nio.charset.StandardCharsets.UTF_8)
++      val bLen = bytes.length
++      if (bLen == str.length && appendEscapedAsciiBytes(bytes, bLen)) {
++        return
++      }
++      appendEscapedString(str)
++      return
++    }
+     if (CharSWAR.hasEscapeChar(str)) {
+       appendEscapedString(str)
+       return
+@@ -338,6 +347,68 @@ class BaseByteRenderer[T <: java.io.OutputStream](
+    * Fast path for escaping a concrete String when escapeUnicode is false. Avoids CharSequence
+    * interface dispatch and moves buffer capacity checks out of the printable-ASCII inner loop.
+    */
++
++  /**
++   * Fast path for pure-ASCII strings with occasional escapes (e.g. multi-line templates).
++   * Uses 8-byte SWAR escape scanning and bulk System.arraycopy between escapes.
++   * Since caller verifies bytes.length == str.length (under UTF-8 encoding), every byte is
++   * guaranteed to be in 0x00..0x7F (no multi-byte UTF-8 or C1 control chars 0x80..0x9F).
++   */
++  private def appendEscapedAsciiBytes(bytes: Array[Byte], bLen: Int): Boolean = {
++    val firstEscape = CharSWAR.findFirstEscapeChar(bytes, 0, bLen)
++    if (firstEscape < 0) {
++      elemBuilder.ensureLength(bLen + 2)
++      val arr = elemBuilder.arr
++      val pos = elemBuilder.length
++      arr(pos) = '"'.toByte
++      System.arraycopy(bytes, 0, arr, pos + 1, bLen)
++      arr(pos + 1 + bLen) = '"'.toByte
++      elemBuilder.length = pos + bLen + 2
++    } else {
++      // Single-pass with modest headroom instead of scanning twice for exact length.
++      val headroom = Math.min(bLen >>> 4, 65536)
++      elemBuilder.ensureLength(bLen + headroom + 16)
++      var arr = elemBuilder.arr
++      var outPos = elemBuilder.length
++      arr(outPos) = '"'.toByte
++      outPos += 1
++      var from = 0
++      var escPos = firstEscape
++      while (escPos >= 0) {
++        val chunkLen = escPos - from
++        if (chunkLen > 0) {
++          if (outPos + chunkLen + 8 > arr.length) {
++            elemBuilder.length = outPos
++            elemBuilder.ensureLength(Math.max(bLen - from + 64, chunkLen + 64))
++            arr = elemBuilder.arr
++          }
++          System.arraycopy(bytes, from, arr, outPos, chunkLen)
++          outPos += chunkLen
++        } else if (outPos + 8 > arr.length) {
++          elemBuilder.length = outPos
++          elemBuilder.ensureLength(Math.max(bLen - from + 64, 64))
++          arr = elemBuilder.arr
++        }
++        outPos = escapeByteInline(bytes(escPos) & 0xff, arr, outPos)
++        from = escPos + 1
++        escPos = if (from < bLen) CharSWAR.findFirstEscapeChar(bytes, from, bLen) else -1
++      }
++      if (from < bLen) {
++        val tailLen = bLen - from
++        if (outPos + tailLen + 1 > arr.length) {
++          elemBuilder.length = outPos
++          elemBuilder.ensureLength(tailLen + 1)
++          arr = elemBuilder.arr
++        }
++        System.arraycopy(bytes, from, arr, outPos, tailLen)
++        outPos += tailLen
++      }
++      arr(outPos) = '"'.toByte
++      elemBuilder.length = outPos + 1
++    }
++    true
++  }
++
+   private def appendEscapedString(str: String): Unit = {
+     val len = str.length
+     elemBuilder.ensureLength(len + 2)
+-- 
+2.39.5
