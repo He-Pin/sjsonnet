@@ -1,0 +1,320 @@
+From 74f9075cca16a3facb440c293d80c4645acefbd6 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 21:05:38 +0000
+Subject: [PATCH] perf(yaml): eliminate regexes, buffer flushes, and
+ string/number slow paths in YamlRenderer
+
+Replace all 7 regex Patterns in YamlRenderer (newlinePattern plus 6 key
+classification patterns, reserved Set, and key.toLowerCase) with
+zero-alloc, regex-free character scanners (splitNewlines, isSafeBareKey
+with e/E float-exponent guard). In YamlRenderer instance methods:
+- Trim trailing space after ':'/'-' directly in elemBuilder when >= 2
+  chars are buffered instead of forcing writeOutToIfLongerThan(_out, 0)
+  on every newline.
+- Reuse BaseCharRenderer.indentCache for cached newline+indent arrays.
+- Add CharSWAR no-escape bulk getChars fast path for quoted strings/keys
+  (falling back to upickle RenderUtils.escapeChar otherwise).
+- Fast-path exact integer doubles via writeLongDirect.
+
+Benchmarks (go_suite/manifestYamlDoc.jsonnet, quote_keys=true):
+- JDK 21 JMH 1.37 (-wi 5 -i 10 -f 1): 0.074 -> 0.072 ms/op (-2.7%)
+- Scala Native 0.5.14-SNAPSHOT Immix (n=81 interleaved):
+  3.230 -> 3.160 ms (-0.070 ms / -2.2%; regex removal alone was 3.184 ms)
+- Parity: byte-exact match vs baseline and jrsonnet v0.5.0-pre98 on
+  manifestYamlDoc.jsonnet and quote_keys=false edge cases.
+---
+ .../src/sjsonnet/PrettyYamlRenderer.scala     |   2 +-
+ sjsonnet/src/sjsonnet/YamlRenderer.scala      | 226 +++++++++++++-----
+ 2 files changed, 170 insertions(+), 58 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/PrettyYamlRenderer.scala b/sjsonnet/src/sjsonnet/PrettyYamlRenderer.scala
+index 9c6f364..dbfcd14 100644
+--- a/sjsonnet/src/sjsonnet/PrettyYamlRenderer.scala
++++ b/sjsonnet/src/sjsonnet/PrettyYamlRenderer.scala
+@@ -275,7 +275,7 @@ object PrettyYamlRenderer {
+       indent: Int,
+       lineComment: String): Unit = {
+     val len = str.length()
+-    val splits = YamlRenderer.newlinePattern.split(str, -1)
++    val splits = YamlRenderer.splitNewlines(str)
+     val blockOffsetNumeral = if (str.charAt(0) != ' ') "" else indent
+     val (blockStyle, dropRight) =
+       (str.charAt(len - 1), if (len > 1) Some(str.charAt(len - 2)) else None) match {
+diff --git a/sjsonnet/src/sjsonnet/YamlRenderer.scala b/sjsonnet/src/sjsonnet/YamlRenderer.scala
+index a73516e..83efdb4 100644
+--- a/sjsonnet/src/sjsonnet/YamlRenderer.scala
++++ b/sjsonnet/src/sjsonnet/YamlRenderer.scala
+@@ -19,13 +19,7 @@ class YamlRenderer(
+     override def visitString(s: CharSequence, index: Int): StringBuilderWriter = {
+       YamlRenderer.this.flushBuffer()
+       if (quoteKeys || !YamlRenderer.isSafeBareKey(s.toString)) {
+-        upickle.core.RenderUtils.escapeChar(
+-          null,
+-          YamlRenderer.this.elemBuilder,
+-          s,
+-          escapeUnicode = false,
+-          wrapQuotes = true
+-        )
++        YamlRenderer.this.appendQuotedString(s)
+       } else {
+         YamlRenderer.this.appendString(s.toString)
+       }
+@@ -47,7 +41,7 @@ class YamlRenderer(
+       elemBuilder.append('"')
+     } else if (s.charAt(len - 1) == '\n') {
+       val str = s.toString
+-      val splits = YamlRenderer.newlinePattern.split(str, -1)
++      val splits = YamlRenderer.splitNewlines(str)
+       val blockOffsetNumeral = if (str.charAt(0) != ' ') "" else indent
+       val (blockStyle, dropRight) =
+         if (len > 1 && str.charAt(len - 2) == '\n') (s"|${blockOffsetNumeral}+", 1)
+@@ -61,6 +55,23 @@ class YamlRenderer(
+       }
+       depth -= 1
+     } else {
++      appendQuotedString(s)
++    }
++    flushCharBuilder()
++    _out
++  }
++
++  private def appendQuotedString(s: CharSequence): Unit = s match {
++    case str: String if !CharSWAR.hasEscapeChar(str) =>
++      val len = str.length
++      elemBuilder.ensureLength(len + 2)
++      elemBuilder.appendUnsafe('"')
++      val cbArr = elemBuilder.arr
++      val pos = elemBuilder.getLength
++      str.getChars(0, len, cbArr, pos)
++      elemBuilder.length = pos + len
++      elemBuilder.appendUnsafe('"')
++    case _ =>
+       upickle.core.RenderUtils.escapeChar(
+         null,
+         elemBuilder,
+@@ -68,29 +79,45 @@ class YamlRenderer(
+         escapeUnicode = false,
+         wrapQuotes = true
+       )
+-    }
+-    flushCharBuilder()
+-    _out
+   }
+ 
+   override def visitFloat64(d: Double, index: Int): StringBuilderWriter = {
+-    flushBuffer()
+-    appendString(RenderUtils.renderDouble(d))
++    val l = d.toLong
++    if (RenderUtils.isExactLongDouble(d, l)) {
++      writeLongDirect(l)
++    } else {
++      flushBuffer()
++      appendString(RenderUtils.renderDouble(d))
++    }
+     flushCharBuilder()
+     _out
+   }
+ 
+   override def flushBuffer(): Unit = {
+     if (newlineBuffered) {
+-      // drop space between colon/dash and newline
+-      elemBuilder.writeOutToIfLongerThan(_out, 0)
+-      if (outBuffer.length() > 1 && outBuffer.charAt(outBuffer.length() - 1) == ' ') {
+-        val ch = outBuffer.charAt(outBuffer.length() - 2)
+-        if (ch == ':' || ch == '-') {
+-          outBuffer.setLength(outBuffer.length() - 1)
++      // drop space between colon/dash and newline without forcing a buffer flush when possible
++      val ebLen = elemBuilder.getLength
++      if (ebLen >= 2) {
++        val cbArr = elemBuilder.arr
++        if (cbArr(ebLen - 1) == ' ') {
++          val ch = cbArr(ebLen - 2)
++          if (ch == ':' || ch == '-') elemBuilder.length = ebLen - 1
++        }
++      } else {
++        elemBuilder.writeOutToIfLongerThan(_out, 0)
++        if (outBuffer.length() > 1 && outBuffer.charAt(outBuffer.length() - 1) == ' ') {
++          val ch = outBuffer.charAt(outBuffer.length() - 2)
++          if (ch == ':' || ch == '-') {
++            outBuffer.setLength(outBuffer.length() - 1)
++          }
+         }
+       }
+-      YamlRenderer.writeIndentation(elemBuilder, indent * depth)
++      if (depth >= 0 && depth < BaseCharRenderer.MaxCachedDepth && indentCache != null) {
++        val cached = indentCache(depth)
++        elemBuilder.appendAll(cached, cached.length)
++      } else {
++        YamlRenderer.writeIndentation(elemBuilder, indent * depth)
++      }
+       flushCharBuilder()
+     }
+     if (dashBuffered) {
+@@ -188,43 +215,128 @@ class YamlRenderer(
+     }
+ }
+ object YamlRenderer {
+-  private[sjsonnet] val newlinePattern = Platform.getPatternFromCache("\n")
+-  private val safeYamlKeyPattern = Platform.getPatternFromCache("^[a-zA-Z0-9/._-]+$")
+-  private val yamlReserved = Set(
+-    "true",
+-    "false",
+-    "null",
+-    "yes",
+-    "no",
+-    "on",
+-    "off",
+-    "y",
+-    "n",
+-    ".nan",
+-    "+.inf",
+-    "-.inf",
+-    ".inf",
+-    "null",
+-    "-",
+-    "---",
+-    "''"
+-  )
+-  private val yamlTimestampPattern = Platform.getPatternFromCache("^(?:[0-9]*-){2}[0-9]*$")
+-  private val yamlBinaryPattern = Platform.getPatternFromCache("^[-+]?0b[0-1_]+$")
+-  private val yamlHexPattern = Platform.getPatternFromCache("^[-+]?0x[0-9a-fA-F_]+$")
+-  private val yamlFloatPattern =
+-    Platform.getPatternFromCache("^[-+]?([0-9_]*)*(\\.[0-9_]*)?(e[-+]?[0-9_]+)?$")
+-  private val yamlIntPattern = Platform.getPatternFromCache("^[-+]?[0-9_]+$")
+-
+-  private def isSafeBareKey(k: String) = {
+-    val l = k.toLowerCase
+-    !yamlReserved.contains(l) &&
+-    safeYamlKeyPattern.matcher(k).matches() &&
+-    !yamlTimestampPattern.matcher(l).matches() &&
+-    !yamlBinaryPattern.matcher(k).matches() &&
+-    !yamlHexPattern.matcher(k).matches() &&
+-    !yamlFloatPattern.matcher(l).matches() &&
+-    !yamlIntPattern.matcher(l).matches()
++  /** Regex-free equivalent of `newlinePattern.split(str, -1)`. */
++  private[sjsonnet] def splitNewlines(str: String): Array[String] = {
++    val len = str.length
++    var count = 1
++    var idx = str.indexOf('\n')
++    while (idx >= 0) {
++      count += 1
++      idx = str.indexOf('\n', idx + 1)
++    }
++    val out = new Array[String](count)
++    var start = 0
++    var pos = 0
++    idx = str.indexOf('\n')
++    while (idx >= 0) {
++      out(pos) = str.substring(start, idx)
++      pos += 1
++      start = idx + 1
++      idx = str.indexOf('\n', start)
++    }
++    out(pos) = if (start <= len) str.substring(start, len) else ""
++    out
++  }
++
++  @inline private def isSafeKeyChar(c: Char): Boolean =
++    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
++    c == '/' || c == '.' || c == '_' || c == '-'
++
++  @inline private def isDigitOrUnderscore(c: Char): Boolean =
++    (c >= '0' && c <= '9') || c == '_'
++
++  @inline private def isHexOrUnderscore(c: Char): Boolean =
++    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '_'
++
++  private def isYamlReserved(k: String): Boolean =
++    k.length match {
++      case 1 =>
++        val c = k.charAt(0)
++        c == 'y' || c == 'Y' || c == 'n' || c == 'N' || c == '-'
++      case 2 =>
++        k.equalsIgnoreCase("no") || k.equalsIgnoreCase("on") || k == "''"
++      case 3 =>
++        k.equalsIgnoreCase("yes") || k.equalsIgnoreCase("off") || k == "---"
++      case 4 =>
++        k.equalsIgnoreCase("true") || k.equalsIgnoreCase("null") ||
++        k.equalsIgnoreCase(".nan") || k.equalsIgnoreCase(".inf")
++      case 5 =>
++        k.equalsIgnoreCase("false") || k.equalsIgnoreCase("+.inf") || k.equalsIgnoreCase("-.inf")
++      case _ => false
++    }
++
++  private def isYamlTimestamp(k: String, len: Int): Boolean = {
++    var dashes = 0
++    var i = 0
++    while (i < len) {
++      val c = k.charAt(i)
++      if (c == '-') {
++        dashes += 1
++        if (dashes > 2) return false
++      } else if (c < '0' || c > '9') {
++        return false
++      }
++      i += 1
++    }
++    dashes == 2
++  }
++
++  private def isYamlNumericLike(k: String, len: Int): Boolean = {
++    var i = 0
++    val c0 = k.charAt(0)
++    if (c0 == '-' || c0 == '+') i = 1
++    // Binary: ^[-+]?0b[0-1_]+$
++    if (i + 2 < len && k.charAt(i) == '0' && k.charAt(i + 1) == 'b') {
++      var j = i + 2
++      var ok = true
++      while (j < len && ok) {
++        val c = k.charAt(j)
++        if (c != '0' && c != '1' && c != '_') ok = false
++        j += 1
++      }
++      if (ok) return true
++    }
++    // Hex: ^[-+]?0x[0-9a-fA-F_]+$
++    if (i + 2 < len && k.charAt(i) == '0' && k.charAt(i + 1) == 'x') {
++      var j = i + 2
++      var ok = true
++      while (j < len && ok) {
++        if (!isHexOrUnderscore(k.charAt(j))) ok = false
++        j += 1
++      }
++      if (ok) return true
++    }
++    // Float / Int (case-insensitive exponent 'e'/'E'):
++    // ^[-+]?[0-9_]*(\.[0-9_]*)?([eE][-+]?[0-9_]+)?$
++    while (i < len && isDigitOrUnderscore(k.charAt(i))) i += 1
++    if (i < len && k.charAt(i) == '.') {
++      i += 1
++      while (i < len && isDigitOrUnderscore(k.charAt(i))) i += 1
++    }
++    if (i < len && (k.charAt(i) == 'e' || k.charAt(i) == 'E')) {
++      i += 1
++      if (i < len && (k.charAt(i) == '-' || k.charAt(i) == '+')) i += 1
++      val expStart = i
++      while (i < len && isDigitOrUnderscore(k.charAt(i))) i += 1
++      if (i == expStart) return false
++    }
++    i == len
++  }
++
++  /** Regex-free, zero-allocation equivalent of the original YAML bare-key predicate. */
++  private def isSafeBareKey(k: String): Boolean = {
++    val len = k.length
++    if (len == 0) return false
++    var i = 0
++    while (i < len) {
++      if (!isSafeKeyChar(k.charAt(i))) return false
++      i += 1
++    }
++    if (isYamlReserved(k)) return false
++    val c0 = k.charAt(0)
++    // Keys starting with an ASCII letter cannot match timestamp, binary, hex, float, or int.
++    if (((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) && c0 != 'e' && c0 != 'E') return true
++    !isYamlTimestamp(k, len) && !isYamlNumericLike(k, len)
+   }
+ 
+   def writeIndentation(out: upickle.core.CharBuilder, n: Int): Unit = {
+-- 
+2.39.5
