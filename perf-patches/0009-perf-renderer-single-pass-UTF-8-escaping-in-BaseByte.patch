@@ -1,0 +1,134 @@
+From f61a87c2b9eb3f901524073fefdf1bf891308d6f Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 09:49:15 +0000
+Subject: [PATCH] perf(renderer): single-pass UTF-8 escaping in
+ BaseByteRenderer.appendEscapedStringBytes
+
+---
+ sjsonnet/src/sjsonnet/BaseByteRenderer.scala | 104 +++++++++++++++----
+ 1 file changed, 85 insertions(+), 19 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/BaseByteRenderer.scala b/sjsonnet/src/sjsonnet/BaseByteRenderer.scala
+index cb5e1b6..56a819e 100644
+--- a/sjsonnet/src/sjsonnet/BaseByteRenderer.scala
++++ b/sjsonnet/src/sjsonnet/BaseByteRenderer.scala
+@@ -335,32 +335,98 @@ class BaseByteRenderer[T <: java.io.OutputStream](
+   }
+ 
+   private def appendEscapedStringBytes(s: CharSequence, escapeUnicode: Boolean): Unit = {
+-    elemBuilder.append('"')
+-    var i = 0
+-    var start = 0
+     val len = s.length
++    elemBuilder.ensureLength(len + 2)
++    var arr = elemBuilder.arr
++    var outPos = elemBuilder.length
++    arr(outPos) = '"'.toByte
++    outPos += 1
++    var i = 0
+     while (i < len) {
+       val c = s.charAt(i)
+-      val needsEscape =
+-        c == '"' || c == '\\' || c < 0x20 || (c >= 0x7f && c <= 0x9f) || (escapeUnicode && c > 0x7e)
+-      if (needsEscape) {
+-        appendUtf8Slice(s, start, i)
++      if (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') {
++        if (outPos >= arr.length) {
++          elemBuilder.length = outPos
++          elemBuilder.ensureLength(len - i + 16)
++          arr = elemBuilder.arr
++        }
++        arr(outPos) = c.toByte
++        outPos += 1
++        i += 1
++      } else if (c < 0x80 || (c >= 0x7f && c <= 0x9f) || escapeUnicode) {
++        if (outPos + 6 >= arr.length) {
++          elemBuilder.length = outPos
++          elemBuilder.ensureLength(len - i + 32)
++          arr = elemBuilder.arr
++        }
+         c match {
+-          case '"'  => appendEscapedAsciiByte('"')
+-          case '\\' => appendEscapedAsciiByte('\\')
+-          case '\b' => appendEscapedAsciiByte('b')
+-          case '\f' => appendEscapedAsciiByte('f')
+-          case '\n' => appendEscapedAsciiByte('n')
+-          case '\r' => appendEscapedAsciiByte('r')
+-          case '\t' => appendEscapedAsciiByte('t')
+-          case _    => appendUnicodeEscapeByte(c)
++          case '"' =>
++            arr(outPos) = '\\'.toByte; arr(outPos + 1) = '"'.toByte; outPos += 2
++          case '\\' =>
++            arr(outPos) = '\\'.toByte; arr(outPos + 1) = '\\'.toByte; outPos += 2
++          case '\b' =>
++            arr(outPos) = '\\'.toByte; arr(outPos + 1) = 'b'.toByte; outPos += 2
++          case '\f' =>
++            arr(outPos) = '\\'.toByte; arr(outPos + 1) = 'f'.toByte; outPos += 2
++          case '\n' =>
++            arr(outPos) = '\\'.toByte; arr(outPos + 1) = 'n'.toByte; outPos += 2
++          case '\r' =>
++            arr(outPos) = '\\'.toByte; arr(outPos + 1) = 'r'.toByte; outPos += 2
++          case '\t' =>
++            arr(outPos) = '\\'.toByte; arr(outPos + 1) = 't'.toByte; outPos += 2
++          case _ =>
++            arr(outPos) = '\\'.toByte
++            arr(outPos + 1) = 'u'.toByte
++            arr(outPos + 2) = BaseByteRenderer.HEX_BYTES((c >> 12) & 0xf)
++            arr(outPos + 3) = BaseByteRenderer.HEX_BYTES((c >> 8) & 0xf)
++            arr(outPos + 4) = BaseByteRenderer.HEX_BYTES((c >> 4) & 0xf)
++            arr(outPos + 5) = BaseByteRenderer.HEX_BYTES(c & 0xf)
++            outPos += 6
+         }
+-        start = i + 1
++        i += 1
++      } else {
++        if (outPos + 4 >= arr.length) {
++          elemBuilder.length = outPos
++          elemBuilder.ensureLength(len - i + 32)
++          arr = elemBuilder.arr
++        }
++        if (c < 0x800) {
++          arr(outPos) = (0xc0 | (c >> 6)).toByte
++          arr(outPos + 1) = (0x80 | (c & 0x3f)).toByte
++          outPos += 2
++        } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len && {
++            val low = s.charAt(i + 1)
++            low >= 0xdc00 && low <= 0xdfff
++          }
++        ) {
++          val cp = Character.toCodePoint(c, s.charAt(i + 1))
++          arr(outPos) = (0xf0 | (cp >> 18)).toByte
++          arr(outPos + 1) = (0x80 | ((cp >> 12) & 0x3f)).toByte
++          arr(outPos + 2) = (0x80 | ((cp >> 6) & 0x3f)).toByte
++          arr(outPos + 3) = (0x80 | (cp & 0x3f)).toByte
++          outPos += 4
++          i += 1
++        } else if (c >= 0xd800 && c <= 0xdfff) {
++          arr(outPos) = 0xef.toByte
++          arr(outPos + 1) = 0xbf.toByte
++          arr(outPos + 2) = 0xbd.toByte
++          outPos += 3
++        } else {
++          arr(outPos) = (0xe0 | (c >> 12)).toByte
++          arr(outPos + 1) = (0x80 | ((c >> 6) & 0x3f)).toByte
++          arr(outPos + 2) = (0x80 | (c & 0x3f)).toByte
++          outPos += 3
++        }
++        i += 1
+       }
+-      i += 1
+     }
+-    appendUtf8Slice(s, start, len)
+-    elemBuilder.append('"')
++    if (outPos >= arr.length) {
++      elemBuilder.length = outPos
++      elemBuilder.ensureLength(1)
++      arr = elemBuilder.arr
++    }
++    arr(outPos) = '"'.toByte
++    elemBuilder.length = outPos + 1
+   }
+ 
+   private def appendUtf8Slice(s: CharSequence, from: Int, to: Int): Unit = {
+-- 
+2.39.5
