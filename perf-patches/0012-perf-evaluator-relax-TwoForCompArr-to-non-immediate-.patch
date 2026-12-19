@@ -1,0 +1,114 @@
+From 02f8a39425823c81d8d6f2d133b61e69e7d1c912 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 10:16:47 +0000
+Subject: [PATCH] perf(evaluator): relax TwoForCompArr to non-immediate bodies
+ using extendSimple
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Motivation & Mechanism:
+- Two-level array comprehensions `[body for i in outer for j in inner]` with
+  invariant `inner` previously fell back to eager `visitCompFused` whenever
+  `body` was non-immediate (e.g. object literal or closure), evaluating and
+  allocating all `outer.length * inner.length` elements upfront.
+- Mirror `SingleForCompArr` by relaxing the `visitComp` guard to
+  `e.rest.length == 1` and skipping `compilePureCompBody` when `!immediate`.
+- Inside `TwoForCompArr`, preserve the mutable-scope fast path for immediate
+  bodies and evaluate non-immediate bodies lazily via immutable
+  `scope.extendSimple(outer.eval(outerIdx), inner.eval(innerIdx))`.
+
+JMH 1.37 (JDK 21.0.12, -wi 3 -w 1s -i 5 -r 1s -f 1):
+- 2for_lazy_local_r (500x500 [{a:i,b:j}] indexing 2 elements): 0.198 ± 0.278 ms/op
+  (steady-state iters 3-5: 0.136-0.156 ms/op; avoids eager 250k object materialization)
+- go_suite/comparison2.jsonnet: 112.995 ± 56.458 -> 115.582 ± 113.119 ms/op (flat within noise)
+
+Scala Native (0.5.14-SNAPSHOT, ReleaseFast, LTO.None, Immix, median of 15 interleaved):
+- 2for_lazy_local_r: 41.661 -> 4.313 ms (-89.6%), MinFlt 10069 -> 1540 (-84.7%), RSS 47052 -> 12848 KB (-72.7%)
+- 2for_len_local_r: 42.276 -> 3.835 ms (-90.9%), MinFlt 10069 -> 1045 (-89.6%), RSS 47020 -> 10952 KB (-76.7%)
+- go_suite/comparison2.jsonnet: 100.105 -> 100.918 ms (+0.8%), MinFlt 14318 -> 14320 (+2), RSS 63940 -> 63976 KB (+0.1%)
+- cpp_suite/realistic1.jsonnet: 8.214 -> 7.971 ms (-3.0%), MinFlt 1923 -> 1929 (+6), RSS 14372 -> 14392 KB (+0.1%)
+
+Tests & Parity:
+- 7/7 directed semantic tests (object body, closure capture, lazy indexing, empty outer/inner, if-filter fallback, dependent inner fallback) passed.
+---
+ sjsonnet/src/sjsonnet/Evaluator.scala | 43 ++++++++++++++++-----------
+ 1 file changed, 26 insertions(+), 17 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Evaluator.scala b/sjsonnet/src/sjsonnet/Evaluator.scala
+index 0ec170f..7ed4efe 100644
+--- a/sjsonnet/src/sjsonnet/Evaluator.scala
++++ b/sjsonnet/src/sjsonnet/Evaluator.scala
+@@ -367,7 +367,7 @@ class Evaluator(
+       }
+     }
+ 
+-    if (e.rest.length == 1 && isImmediateCompBody(e.value)) {
++    if (e.rest.length == 1) {
+       e.rest(0) match {
+         case innerFor: ForSpec if isInvariantExpr(innerFor.cond, scope.length) =>
+           return visitExpr(e.first.cond)(scope) match {
+@@ -380,12 +380,16 @@ class Evaluator(
+                   if (length > Int.MaxValue)
+                     Error.fail("array too large (" + length + " elements)", e.pos)
+                   if (debugStats != null) debugStats.arrayCompIterations += length
+-                  val pureBody = (outer, inner) match {
+-                    case (outerRange: Val.RangeArr, innerRange: Val.RangeArr)
+-                        if outerRange.isCompactRange && innerRange.isCompactRange =>
+-                      compilePureCompBody(e.value, scope.length, scope.length + 1)
+-                    case _ => null
+-                  }
++                  val immediate = isImmediateCompBody(e.value)
++                  val pureBody =
++                    if (!immediate) null
++                    else
++                      (outer, inner) match {
++                        case (outerRange: Val.RangeArr, innerRange: Val.RangeArr)
++                            if outerRange.isCompactRange && innerRange.isCompactRange =>
++                          compilePureCompBody(e.value, scope.length, scope.length + 1)
++                        case _ => null
++                      }
+                   if (pureBody != null)
+                     new PureTwoRangeCompArr(
+                       e.pos,
+@@ -447,7 +451,8 @@ class Evaluator(
+       body: Expr,
+       size: Int)
+       extends Val.LazyIndexedArr(pos0, size) {
+-    private val mutableScope = scope.extendBy(2)
++    private val immediateBody = isImmediateCompBody(body)
++    private val mutableScope = if (immediateBody) scope.extendBy(2) else scope
+     private val outerSlot = scope.length
+     private val innerSlot = outerSlot + 1
+     private val innerLen = inner.length
+@@ -455,15 +460,19 @@ class Evaluator(
+     protected def computeValue(i: Int): Val = {
+       val outerIdx = i / innerLen
+       val innerIdx = i - outerIdx * innerLen
+-      val bindings = mutableScope.bindings
+-      val previousOuter = bindings(outerSlot)
+-      val previousInner = bindings(innerSlot)
+-      bindings(outerSlot) = outer.eval(outerIdx)
+-      bindings(innerSlot) = inner.eval(innerIdx)
+-      try computeImmediateBody(body)(mutableScope)
+-      finally {
+-        bindings(outerSlot) = previousOuter
+-        bindings(innerSlot) = previousInner
++      if (immediateBody) {
++        val bindings = mutableScope.bindings
++        val previousOuter = bindings(outerSlot)
++        val previousInner = bindings(innerSlot)
++        bindings(outerSlot) = outer.eval(outerIdx)
++        bindings(innerSlot) = inner.eval(innerIdx)
++        try computeImmediateBody(body)(mutableScope)
++        finally {
++          bindings(outerSlot) = previousOuter
++          bindings(innerSlot) = previousInner
++        }
++      } else {
++        visitExpr(body)(scope.extendSimple(outer.eval(outerIdx), inner.eval(innerIdx)))
+       }
+     }
+ 
+-- 
+2.39.5

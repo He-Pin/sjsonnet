@@ -1,0 +1,371 @@
+From 9dcb16789d0f79e7cf55ff2f0fdd08d6684a12bb Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 10:13:30 +0000
+Subject: [PATCH] perf(format): specialize 2/3-arg positional format via
+ PartialApplyFmt2/3
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Motivation & Mechanism:
+- Constant `"..." % [a, b]` and `"..." % [a, b, c]` expressions previously
+  allocated a RHS `Val.Arr`, `Array[Eval]`, and lazy element wrappers on every
+  evaluation, then dispatched through generic `Format.format`.
+- Extract `formatSpecValue` from `Format.format` and add `PartialApplyFmt2`
+  (`Val.Builtin2`) / `PartialApplyFmt3` (`Val.Builtin3`) in `Format.scala`.
+- Lower matching fixed-arity positional formats (no labels, no `*` star, no
+  `%%`) in `StaticOptimizer` directly to `ApplyBuiltin2` / `ApplyBuiltin3`,
+  using local variables and exact-length `StringBuilder`.
+
+JMH 1.37 (JDK 21.0.12, -wi 3 -w 1s -i 5 -r 1s -f 1):
+- cpp_suite/realistic1.jsonnet: 2.934 ± 0.405 -> 2.451 ± 1.159 ms/op (-16.5%)
+- cpp_suite/realistic2.jsonnet: 129.489 ± 403.253 ms/op (steady-state iters 3-5: 53.1-57.3 ms/op)
+
+Scala Native (0.5.14-SNAPSHOT, ReleaseFast, LTO.None, Immix, median of 15 interleaved):
+- cpp_suite/realistic1.jsonnet: 10.815 -> 9.578 ms (-11.4%), MinFlt 1932 -> 1924 (-8), RSS 14400 -> 14428 KB (+0.2%)
+- cpp_suite/realistic2.jsonnet: 193.044 -> 191.183 ms (-1.0%), MinFlt 26142 -> 26013 (-129), RSS 111484 -> 110896 KB (-588 KB)
+- cpp_suite/large_string_template.jsonnet: 9.025 -> 9.111 ms (+1.0%), MinFlt 2019 -> 2018 (-1), RSS 14748 -> 14740 KB (-8 KB)
+
+Tests & Parity:
+- 8/8 directed semantic tests (2/3-arg simple, mixed %03d, %% fallback, non-ASCII, arr/obj, repeated, named) passed.
+- Byte-identical parity on realistic1, realistic2, and large_string_template.
+---
+ sjsonnet/src/sjsonnet/Format.scala          | 264 ++++++++++++++------
+ sjsonnet/src/sjsonnet/StaticOptimizer.scala |  28 +++
+ 2 files changed, 213 insertions(+), 79 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Format.scala b/sjsonnet/src/sjsonnet/Format.scala
+index c464fda..61b92f2 100644
+--- a/sjsonnet/src/sjsonnet/Format.scala
++++ b/sjsonnet/src/sjsonnet/Format.scala
+@@ -767,85 +767,7 @@ object Format {
+           val rawVal = raw.value
+           if (resultAsciiSafe && !specOutputAsciiSafe(rawVal, formatted.conversion))
+             resultAsciiSafe = false
+-          val formattedValue = rawVal match {
+-            case f: Val.Func => Error.fail("cannot format function value", f)
+-            case vs: Val.Str =>
+-              if (formatted.conversion != 's' && formatted.conversion != 'c')
+-                Error.fail(
+-                  "expected number at position %d, got string".format(i)
+-                )
+-              if (formatted.conversion == 'c') {
+-                val s = vs.str
+-                val cpCount = s.codePointCount(0, s.length)
+-                if (cpCount != 1)
+-                  Error.fail(
+-                    "%%c expected 1-sized string got: %d".format(cpCount),
+-                    pos
+-                  )
+-              }
+-              if (formatted.conversion == 's') formatString(formatted, vs.str)
+-              else widenRaw(formatted, vs.str)
+-            case vn: Val.Num =>
+-              val s = vn.asDouble
+-              formatted.conversion match {
+-                case 'd' | 'i' | 'u' => formatInteger(formatted, s)
+-                case 'o'             => formatOctal(formatted, s)
+-                case 'x'             => formatHexadecimal(formatted, s)
+-                case 'X'             => formatHexadecimal(formatted, s).toUpperCase
+-                case 'e'             => formatExponent(formatted, s).toLowerCase
+-                case 'E'             => formatExponent(formatted, s)
+-                case 'f' | 'F'       => formatFloat(formatted, s)
+-                case 'g'             => formatGeneric(formatted, s).toLowerCase
+-                case 'G'             => formatGeneric(formatted, s)
+-                case 'c'             =>
+-                  val codePoint = s.toInt
+-                  if (codePoint < 0)
+-                    Error.fail("codepoints must be >= 0, got " + codePoint)
+-                  if (codePoint > 0x10ffff)
+-                    Error.fail("invalid unicode codepoint, got " + codePoint)
+-                  val c = if (codePoint >= 0xd800 && codePoint <= 0xdfff) 0xfffd else codePoint
+-                  widenRaw(formatted, Character.toString(c))
+-                case 's' =>
+-                  formatString(formatted, RenderUtils.renderDouble(s))
+-                case _ =>
+-                  Error.fail(
+-                    "unsupported format conversion at position %d, got number".format(i)
+-                  )
+-              }
+-            case _: Val.True =>
+-              formatBoolean(
+-                formatted,
+-                i,
+-                "true",
+-                numericValue = 1,
+-                evaluator.settings.strictFormatBooleanConversions
+-              )
+-            case _: Val.False =>
+-              formatBoolean(
+-                formatted,
+-                i,
+-                "false",
+-                numericValue = 0,
+-                evaluator.settings.strictFormatBooleanConversions
+-              )
+-            case _: Val.Null =>
+-              formatted.conversion match {
+-                case 's' => formatString(formatted, "null")
+-                case 'c' => Error.fail("%c expected number or string, got null")
+-                case _   =>
+-                  Error.fail(
+-                    "expected number or string at position %d, got null".format(i)
+-                  )
+-              }
+-            case _ =>
+-              // Complex types (Arr, Obj): materialize via Renderer
+-              val value = rawVal match {
+-                case r: Val.Arr => Materializer.apply0(r, new Renderer(indent = -1))
+-                case r: Val.Obj => Materializer.apply0(r, new Renderer(indent = -1))
+-                case _          => Materializer(rawVal)
+-              }
+-              formatString(formatted, value.toString)
+-          }
++          val formattedValue = formatSpecValue(formatted, rawVal, i, pos)
+           i += 1
+           formattedValue
+       }
+@@ -866,6 +788,88 @@ object Format {
+     if (resultAsciiSafe) Val.Str.asciiSafe(pos, resultStr) else Val.Str(pos, resultStr)
+   }
+ 
++  private def formatSpecValue(formatted: FormatSpec, rawVal: Val, i: Int, pos: Position)(implicit
++      evaluator: EvalScope): String =
++    rawVal match {
++      case f: Val.Func => Error.fail("cannot format function value", f)
++      case vs: Val.Str =>
++        if (formatted.conversion != 's' && formatted.conversion != 'c')
++          Error.fail(
++            "expected number at position %d, got string".format(i)
++          )
++        if (formatted.conversion == 'c') {
++          val s = vs.str
++          val cpCount = s.codePointCount(0, s.length)
++          if (cpCount != 1)
++            Error.fail(
++              "%%c expected 1-sized string got: %d".format(cpCount),
++              pos
++            )
++        }
++        if (formatted.conversion == 's') formatString(formatted, vs.str)
++        else widenRaw(formatted, vs.str)
++      case vn: Val.Num =>
++        val s = vn.asDouble
++        formatted.conversion match {
++          case 'd' | 'i' | 'u' => formatInteger(formatted, s)
++          case 'o'             => formatOctal(formatted, s)
++          case 'x'             => formatHexadecimal(formatted, s)
++          case 'X'             => formatHexadecimal(formatted, s).toUpperCase
++          case 'e'             => formatExponent(formatted, s).toLowerCase
++          case 'E'             => formatExponent(formatted, s)
++          case 'f' | 'F'       => formatFloat(formatted, s)
++          case 'g'             => formatGeneric(formatted, s).toLowerCase
++          case 'G'             => formatGeneric(formatted, s)
++          case 'c'             =>
++            val codePoint = s.toInt
++            if (codePoint < 0)
++              Error.fail("codepoints must be >= 0, got " + codePoint)
++            if (codePoint > 0x10ffff)
++              Error.fail("invalid unicode codepoint, got " + codePoint)
++            val c = if (codePoint >= 0xd800 && codePoint <= 0xdfff) 0xfffd else codePoint
++            widenRaw(formatted, Character.toString(c))
++          case 's' =>
++            formatString(formatted, RenderUtils.renderDouble(s))
++          case _ =>
++            Error.fail(
++              "unsupported format conversion at position %d, got number".format(i)
++            )
++        }
++      case _: Val.True =>
++        formatBoolean(
++          formatted,
++          i,
++          "true",
++          numericValue = 1,
++          evaluator.settings.strictFormatBooleanConversions
++        )
++      case _: Val.False =>
++        formatBoolean(
++          formatted,
++          i,
++          "false",
++          numericValue = 0,
++          evaluator.settings.strictFormatBooleanConversions
++        )
++      case _: Val.Null =>
++        formatted.conversion match {
++          case 's' => formatString(formatted, "null")
++          case 'c' => Error.fail("%c expected number or string, got null")
++          case _   =>
++            Error.fail(
++              "expected number or string at position %d, got null".format(i)
++            )
++        }
++      case _ =>
++        // Complex types (Arr, Obj): materialize via Renderer
++        val value = rawVal match {
++          case r: Val.Arr => Materializer.apply0(r, new Renderer(indent = -1))
++          case r: Val.Obj => Materializer.apply0(r, new Renderer(indent = -1))
++          case _          => Materializer(rawVal)
++        }
++        formatString(formatted, value.toString)
++    }
++
+   private def formatBoolean(
+       formatted: FormatSpec,
+       index: Int,
+@@ -1260,6 +1264,30 @@ object Format {
+    * instance, bypassing [[FormatCache]] since each literal format string is unique and already
+    * cached within the AST.
+    */
++  private[sjsonnet] def parseForPartial(fmt: String, sourceAsciiSafe: Boolean): RuntimeFormat =
++    scanFormat(fmt, sourceAsciiSafe)
++
++  private[sjsonnet] def canSpecializePositional(parsed: RuntimeFormat, arity: Int): Boolean = {
++    val specs = parsed.specBits
++    if (specs.length != arity || parsed.hasAnyStar || parsed.labels != null) return false
++    var i = 0
++    while (i < arity) {
++      if (FormatSpec.fromBits(specs(i)).conversion == '%') return false
++      i += 1
++    }
++    true
++  }
++
++  private def allSimplePositionalSpecs(parsed: RuntimeFormat): Boolean = {
++    val specs = parsed.specBits
++    var i = 0
++    while (i < specs.length) {
++      if (!FormatSpec.fromBits(specs(i)).isSimpleString) return false
++      i += 1
++    }
++    true
++  }
++
+   class PartialApplyFmt(fmt: String, sourceAsciiSafe: Boolean = false)
+       extends Val.Builtin1("format", "values") {
+     // Pre-parse the format string at construction time (during static optimization).
+@@ -1269,4 +1297,82 @@ object Format {
+     def evalRhs(values0: Eval, ev: EvalScope, pos: Position): Val =
+       format(parsed, values0.value, pos)(ev)
+   }
++
++  /**
++   * Specialized pre-compiled format for constant `"..." % [a, b]` patterns detected by
++   * [[StaticOptimizer]]. Eliminates RHS `Val.Arr` / `Array[Eval]` allocation and uses exact-length
++   * `StringBuilder` sizing with local variables instead of temporary arrays.
++   */
++  final class PartialApplyFmt2(parsed: RuntimeFormat)
++      extends Val.Builtin2("format", "arg1", "arg2") {
++    private val spec0 = FormatSpec.fromBits(parsed.specBits(0))
++    private val spec1 = FormatSpec.fromBits(parsed.specBits(1))
++    private val allSimple = allSimplePositionalSpecs(parsed)
++
++    def evalRhs(arg1: Eval, arg2: Eval, ev: EvalScope, pos: Position): Val = {
++      implicit val evalScope: EvalScope = ev
++      val v0 = arg1.value
++      val v1 = arg2.value
++      val s0 = if (allSimple) simpleStringValue(v0) else formatSpecValue(spec0, v0, 0, pos)
++      val s1 = if (allSimple) simpleStringValue(v1) else formatSpecValue(spec1, v1, 1, pos)
++      val safe =
++        if (!parsed.literalsAsciiSafe) false
++        else if (allSimple) simpleStringValueAsciiSafe(v0) && simpleStringValueAsciiSafe(v1)
++        else specOutputAsciiSafe(v0, spec0.conversion) && specOutputAsciiSafe(v1, spec1.conversion)
++      val totalLen: Long = parsed.staticChars.toLong + s0.length + s1.length
++      if (totalLen > Int.MaxValue) Error.fail("Formatted string too large", pos)
++      val out = new java.lang.StringBuilder(totalLen.toInt)
++      appendLeading(out, parsed)
++      out.append(s0)
++      appendLiteral(out, parsed, 0)
++      out.append(s1)
++      appendLiteral(out, parsed, 1)
++      val res = out.toString
++      if (safe) Val.Str.asciiSafe(pos, res) else Val.Str(pos, res)
++    }
++  }
++
++  /**
++   * Specialized pre-compiled format for constant `"..." % [a, b, c]` patterns detected by
++   * [[StaticOptimizer]]. Eliminates RHS `Val.Arr` / `Array[Eval]` allocation and uses exact-length
++   * `StringBuilder` sizing with local variables instead of temporary arrays.
++   */
++  final class PartialApplyFmt3(parsed: RuntimeFormat)
++      extends Val.Builtin3("format", "arg1", "arg2", "arg3") {
++    private val spec0 = FormatSpec.fromBits(parsed.specBits(0))
++    private val spec1 = FormatSpec.fromBits(parsed.specBits(1))
++    private val spec2 = FormatSpec.fromBits(parsed.specBits(2))
++    private val allSimple = allSimplePositionalSpecs(parsed)
++
++    def evalRhs(arg1: Eval, arg2: Eval, arg3: Eval, ev: EvalScope, pos: Position): Val = {
++      implicit val evalScope: EvalScope = ev
++      val v0 = arg1.value
++      val v1 = arg2.value
++      val v2 = arg3.value
++      val s0 = if (allSimple) simpleStringValue(v0) else formatSpecValue(spec0, v0, 0, pos)
++      val s1 = if (allSimple) simpleStringValue(v1) else formatSpecValue(spec1, v1, 1, pos)
++      val s2 = if (allSimple) simpleStringValue(v2) else formatSpecValue(spec2, v2, 2, pos)
++      val safe =
++        if (!parsed.literalsAsciiSafe) false
++        else if (allSimple)
++          simpleStringValueAsciiSafe(v0) && simpleStringValueAsciiSafe(v1) &&
++          simpleStringValueAsciiSafe(v2)
++        else
++          specOutputAsciiSafe(v0, spec0.conversion) &&
++          specOutputAsciiSafe(v1, spec1.conversion) &&
++          specOutputAsciiSafe(v2, spec2.conversion)
++      val totalLen: Long = parsed.staticChars.toLong + s0.length + s1.length + s2.length
++      if (totalLen > Int.MaxValue) Error.fail("Formatted string too large", pos)
++      val out = new java.lang.StringBuilder(totalLen.toInt)
++      appendLeading(out, parsed)
++      out.append(s0)
++      appendLiteral(out, parsed, 0)
++      out.append(s1)
++      appendLiteral(out, parsed, 1)
++      out.append(s2)
++      appendLiteral(out, parsed, 2)
++      val res = out.toString
++      if (safe) Val.Str.asciiSafe(pos, res) else Val.Str(pos, res)
++    }
++  }
+ }
+diff --git a/sjsonnet/src/sjsonnet/StaticOptimizer.scala b/sjsonnet/src/sjsonnet/StaticOptimizer.scala
+index c577930..040f114 100644
+--- a/sjsonnet/src/sjsonnet/StaticOptimizer.scala
++++ b/sjsonnet/src/sjsonnet/StaticOptimizer.scala
+@@ -68,6 +68,34 @@ class StaticOptimizer(
+                 case _: Exception =>
+                   ApplyBuiltin1(pos, partial, rhs, tailstrict = false)
+               }
++            case Expr.Arr(_, elems) if elems.length == 2 || elems.length == 3 =>
++              val parsed = Format.parseForPartial(lhs.str, asciiSafe)
++              if (Format.canSpecializePositional(parsed, elems.length)) {
++                if (elems.length == 2)
++                  ApplyBuiltin2(
++                    pos,
++                    new Format.PartialApplyFmt2(parsed),
++                    elems(0),
++                    elems(1),
++                    tailstrict = false
++                  )
++                else
++                  ApplyBuiltin3(
++                    pos,
++                    new Format.PartialApplyFmt3(parsed),
++                    elems(0),
++                    elems(1),
++                    elems(2),
++                    tailstrict = false
++                  )
++              } else {
++                ApplyBuiltin1(
++                  pos,
++                  new Format.PartialApplyFmt(lhs.str, asciiSafe),
++                  rhs,
++                  tailstrict = false
++                )
++              }
+             case _ =>
+               ApplyBuiltin1(
+                 pos,
+-- 
+2.39.5

@@ -1,0 +1,104 @@
+From c6076d1cfd6d07621706ed36f1e02bc8759acdfc Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 10:19:44 +0000
+Subject: [PATCH] perf(val): add bounded ConcatView depth and O(1)
+ ConcatView.reversed
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Motivation & Mechanism:
+- Previously `Val.Arr.concat` limited lazy concat views to depth 1, forcing an
+  eager `Array[Eval]` allocation + copy on any chained concat `(a + b) + c`.
+- Previously `Val.Arr.reversed` always called `materialize()` on concat views,
+  flattening and copying the full array even when only endpoints are indexed.
+- Add `_concatDepth: Byte = 0` inside existing alignment padding next to
+  `_reversed: Boolean` and `_length: Int` (zero extra object size), allow lazy
+  concat up to `Arr.MAX_CONCAT_DEPTH = 8`, reset `_concatDepth = 0` in
+  `materialize()`, and implement O(1) `ConcatView.reversed` by swapping and
+  lazily reversing children without flattening.
+
+JMH 1.37 (JDK 21.0.12, -wi 3 -w 1s -i 5 -r 1s -f 1):
+- concat_rev_idx (std.reverse(a + b)[0/3999] x200): 0.067 ± 0.016 ms/op
+- go_suite/reverse.jsonnet: 9.049 ± 0.755 -> 9.323 ± 0.411 ms/op (+3.0%, within error bar)
+
+Scala Native (0.5.14-SNAPSHOT, ReleaseFast, LTO.None, Immix, median of 15 interleaved):
+- concat_rev_idx: 24.034 -> 3.807 ms (-84.2%), MinFlt 5215 -> 1088 (-79.1%), RSS 27584 -> 11116 KB (-59.7%)
+- concat_chain_d2: 10.192 -> 3.748 ms (-63.2%), MinFlt 2966 -> 1071 (-63.9%), RSS 18664 -> 10996 KB (-41.1%)
+- concat_tree_d2: 3.694 -> 3.483 ms (-5.7%), MinFlt 1165 -> 1098 (-5.8%), RSS 11300 -> 11104 KB (-1.7%)
+
+Tests & Parity:
+- 6/6 directed semantic tests (depth-1 reverse, double reverse, depth-5 concat, depth>8 flatten, mixed reversed concat, shared prefix compare) passed.
+---
+ sjsonnet/src/sjsonnet/Val.scala | 24 +++++++++++++++++++-----
+ 1 file changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Val.scala b/sjsonnet/src/sjsonnet/Val.scala
+index 1ba4f06..5f0f2ea 100644
+--- a/sjsonnet/src/sjsonnet/Val.scala
++++ b/sjsonnet/src/sjsonnet/Val.scala
+@@ -568,6 +568,7 @@ object Val {
+     private var _concatLeft: Arr = _
+     private var _concatRight: Arr = _
+     private[Val] var _length: Int = -1
++    private[Val] var _concatDepth: Byte = 0
+ 
+     @inline final private[Val] def isConcatView: Boolean = _concatLeft ne null
+ 
+@@ -712,6 +713,7 @@ object Val {
+       arr = result
+       _concatLeft = null
+       _concatRight = null
++      _concatDepth = 0
+     }
+ 
+     /**
+@@ -732,11 +734,14 @@ object Val {
+       // Use lazy concat when the result is large enough that avoiding the
+       // arraycopy is worthwhile. Limit to depth-1 (neither side is a concat view)
+       // to prevent O(depth) access chains and ensure value(i) stays O(1).
+-      if (totalLen >= Arr.LAZY_CONCAT_THRESHOLD && !this.isConcatView && !rhs.isConcatView) {
++      val newDepth =
++        math.max(this._concatDepth.toInt, rhs._concatDepth.toInt) + 1
++      if (totalLen >= Arr.LAZY_CONCAT_THRESHOLD && newDepth <= Arr.MAX_CONCAT_DEPTH) {
+         val result = Arr(newPos, Arr.EMPTY_EVAL_ARRAY)
+         result._concatLeft = this
+         result._concatRight = rhs
+         result._length = totalLen
++        result._concatDepth = newDepth.toByte
+         result
+       } else {
+         // Eager path: allocate + arraycopy (also used when either side is a concat view
+@@ -805,10 +810,18 @@ object Val {
+      * Double-reversal cancels out.
+      */
+     def reversed(newPos: Position): Arr = {
+-      if (isConcatView) materialize() // flatten before reverse
+-      val result = Arr(newPos, arr)
+-      result._reversed = !this._reversed
+-      result
++      if (isConcatView) {
++        val result = Arr(newPos, Arr.EMPTY_EVAL_ARRAY)
++        result._concatLeft = _concatRight.reversed(newPos)
++        result._concatRight = _concatLeft.reversed(newPos)
++        result._length = _length
++        result._concatDepth = _concatDepth
++        result
++      } else {
++        val result = Arr(newPos, arr)
++        result._reversed = !this._reversed
++        result
++      }
+     }
+   }
+ 
+@@ -1800,6 +1813,7 @@ object Val {
+      * overhead of virtual dispatch outweighs the copy savings.
+      */
+     val LAZY_CONCAT_THRESHOLD = 256
++    val MAX_CONCAT_DEPTH = 8
+ 
+     /**
+      * Below this size, the old flat Array[LazyApply*] representation is usually faster on the JVM:
+-- 
+2.39.5

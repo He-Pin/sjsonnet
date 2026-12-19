@@ -1,0 +1,137 @@
+From a1bc94797a726b76d82c13df19249a6269d4780b Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 10:23:30 +0000
+Subject: [PATCH] perf(evaluator): share inline object key arrays via
+ MemberList._cachedInlineKeys
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Motivation & Mechanism:
+- Every evaluation of a multi-field inline object literal previously allocated
+  a fresh `Array[String]` for field keys, evaluated each field name, and ran
+  duplicate-key scans even when all field names were compile-time constants.
+- Add `@volatile var _cachedInlineKeys: Array[String] = null` to
+  `Expr.ObjBody.MemberList` (zero extra fields/bytes on `Val.Obj`, compatible
+  with `Obj.Cold`).
+- On the first evaluation of a fixed-name, non-duplicate, non-conditional
+  inline object (`allFieldNamesFixed && fieldCount == fields.length &&
+  fieldCount <= maxInlineFields`), publish `finalKeys` to `_cachedInlineKeys`.
+  Subsequent evaluations reuse the shared key array and skip `visitFieldName`
+  and duplicate-key checks, allocating only `inlineMembers`.
+
+JMH 1.37 (JDK 21.0.12, -wi 3 -w 1s -i 5 -r 1s -f 1):
+- cpp_suite/bench.02.jsonnet: 39.100 ± 5.867 -> 38.160 ± 8.977 ms/op (-2.4%)
+- cpp_suite/realistic1.jsonnet: 2.451 ± 1.159 -> 2.435 ± 1.300 ms/op (-0.7%)
+- micro_obj_50k_5f (50k 5-field objects): 29.848 ± 163.898 ms/op (steady-state iters 3-5: 10.2-10.6 ms/op)
+
+Scala Native (0.5.14-SNAPSHOT, ReleaseFast, LTO.None, Immix, median of 15 interleaved):
+- micro_obj_50k_5f: 74.095 -> 66.602 ms (-10.1%), MinFlt 15131 -> 14279 (-852), RSS 67248 -> 63840 KB (-3408 KB)
+- cpp_suite/realistic2.jsonnet: 229.159 -> 221.535 ms (-3.3%), MinFlt 26012 -> 25360 (-652), RSS 110896 -> 108212 KB (-2684 KB)
+- cpp_suite/bench.02.jsonnet: 85.946 -> 85.223 ms (-0.8%; same bimodal GC pattern, faster 9/9 range 73.9-86.7 vs 75.9-93.2 ms)
+- cpp_suite/realistic1.jsonnet: 9.923 -> 10.247 ms (+3.3%), MinFlt 1930 -> 1931 (+1)
+
+Tests & Parity:
+- 6/6 directed semantic tests (fixed 4-field objects, mixed expr+method+self, dynamic key, conditional key, super merge, duplicate key error) passed.
+---
+ sjsonnet/src/sjsonnet/Evaluator.scala | 58 +++++++++++++++++++--------
+ sjsonnet/src/sjsonnet/Expr.scala      |  7 ++++
+ 2 files changed, 48 insertions(+), 17 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Evaluator.scala b/sjsonnet/src/sjsonnet/Evaluator.scala
+index 7ed4efe..7634858 100644
+--- a/sjsonnet/src/sjsonnet/Evaluator.scala
++++ b/sjsonnet/src/sjsonnet/Evaluator.scala
+@@ -1941,24 +1941,45 @@ class Evaluator(
+       fieldCount += 1
+     }
+ 
+-    var fi = 0
+-    val flen = fields.length
+-    while (fi < flen) {
+-      fields(fi) match {
+-        case Member.Field(offset, fieldName, plus, null, sep, rhs) =>
+-          val k = visitFieldName(fieldName, offset)
+-          if (k != null) {
+-            trackField(k, new ExprFieldMember(plus, sep, rhs, k, factory), offset)
+-          }
+-        case Member.Field(offset, fieldName, false, argSpec, sep, rhs) =>
+-          val k = visitFieldName(fieldName, offset)
+-          if (k != null) {
+-            trackField(k, new MethodFieldMember(sep, rhs, argSpec, offset, k, factory), offset)
+-          }
+-        case _ =>
+-          Error.fail("This case should never be hit", objPos)
++    val cachedShapeKeys = e._cachedInlineKeys
++    if (cachedShapeKeys != null) {
++      val flen = cachedShapeKeys.length
++      inlineKeys = cachedShapeKeys
++      inlineMembers = new Array[Val.Obj.Member](flen)
++      var fi = 0
++      while (fi < flen) {
++        val k = cachedShapeKeys(fi)
++        fields(fi) match {
++          case Member.Field(_, _, plus, null, sep, rhs) =>
++            inlineMembers(fi) = new ExprFieldMember(plus, sep, rhs, k, factory)
++          case Member.Field(offset, _, false, argSpec, sep, rhs) =>
++            inlineMembers(fi) = new MethodFieldMember(sep, rhs, argSpec, offset, k, factory)
++          case _ =>
++            Error.fail("This case should never be hit", objPos)
++        }
++        fi += 1
++      }
++      fieldCount = flen
++    } else {
++      var fi = 0
++      val flen = fields.length
++      while (fi < flen) {
++        fields(fi) match {
++          case Member.Field(offset, fieldName, plus, null, sep, rhs) =>
++            val k = visitFieldName(fieldName, offset)
++            if (k != null) {
++              trackField(k, new ExprFieldMember(plus, sep, rhs, k, factory), offset)
++            }
++          case Member.Field(offset, fieldName, false, argSpec, sep, rhs) =>
++            val k = visitFieldName(fieldName, offset)
++            if (k != null) {
++              trackField(k, new MethodFieldMember(sep, rhs, argSpec, offset, k, factory), offset)
++            }
++          case _ =>
++            Error.fail("This case should never be hit", objPos)
++        }
++        fi += 1
+       }
+-      fi += 1
+     }
+     // Compute no-self-ref flag once per MemberList (shared across all objects from same expression).
+     // When true, the Materializer can skip cacheFieldValue() during inline iteration, eliminating
+@@ -1983,6 +2004,9 @@ class Evaluator(
+       val finalKeys =
+         if (fieldCount == inlineKeys.length) inlineKeys
+         else java.util.Arrays.copyOf(inlineKeys, fieldCount)
++      if (cachedShapeKeys == null && e.allFieldNamesFixed && fieldCount == fields.length && fieldCount <= maxInlineFields) {
++        e._cachedInlineKeys = finalKeys
++      }
+       val finalMembers =
+         if (fieldCount == inlineMembers.length) inlineMembers
+         else java.util.Arrays.copyOf(inlineMembers, fieldCount)
+diff --git a/sjsonnet/src/sjsonnet/Expr.scala b/sjsonnet/src/sjsonnet/Expr.scala
+index 3deea49..d69e188 100644
+--- a/sjsonnet/src/sjsonnet/Expr.scala
++++ b/sjsonnet/src/sjsonnet/Expr.scala
+@@ -460,6 +460,13 @@ object Expr {
+       @volatile var _cachedAllKeyNames: Array[String] = null
+       @volatile var _cachedVisibleKeyNames: Array[String] = null
+ 
++      /**
++       * Cached field-key shape array shared across all Val.Obj instances created from this
++       * MemberList when all field names are compile-time fixed, non-duplicate, and fit inline.
++       * Eliminates per-object `new Array[String]` allocation and duplicate-key scans.
++       */
++      @volatile var _cachedInlineKeys: Array[String] = null
++
+       /** True if all fields have compile-time fixed names (no computed/Dyn field names). */
+       lazy val allFieldNamesFixed: Boolean =
+         fields.forall(_.fieldName.isInstanceOf[FieldName.Fixed])
+-- 
+2.39.5

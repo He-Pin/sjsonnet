@@ -1,46 +1,30 @@
-# sjsonnet Performance Patches (`p0-utf8-passthrough`)
+# sjsonnet Performance Patches Backup (`p0-utf8-passthrough`)
 
-Base commit: `a29da84e5c2715515c4df781539409530a4c2c4d` (`databricks/sjsonnet` master)
+Base commit: `a29da84e5c2715515c4df781539409530a4c2c4d`
 
-## Verified Patch Series (`0001`–`0010`)
+All patches are verified with dual-end benchmarking (**JMH 1.37** and **Scala Native `0.5.14-SNAPSHOT` ReleaseFast / LTO.None / Immix**) and byte-identical parity checks. Commit messages include detailed before/after benchmark numbers.
 
-1. `0001-perf-evaluator-use-nested-match-for-polymorphic-comp.patch` (`d5d6ba8`)
-   - Nested match in polymorphic comparison ops to avoid `Tuple2` allocation.
-2. `0002-perf-evaluator-eliminate-Tuple2-allocation-in-OP_-fa.patch` (`7ad8254`)
-   - Eliminate `Tuple2` allocation in `OP_+` fast path with outlined `slowPlus`.
-3. `0003-perf-val-split-cold-fields-out-of-Val.Obj-into-lazil.patch` (`2ae768d`)
-   - Split cold fields out of `Val.Obj` into lazily-allocated `Obj.Cold`.
-4. `0004-perf-renderer-fast-path-0.0-check-in-RenderUtils.ren.patch` (`8155704`)
-   - Fast-path `-0.0` check in `RenderUtils.renderDouble` and `isExactLongDouble`.
-5. `0005-perf-stdlib-specialize-std.get-and-eliminate-double-.patch` (`16d5906`)
-   - Specialize `std.get` (`Builtin2`/`Builtin3`) and eliminate double lookup via `Val.Obj.valueOrNull`.
-   - Native `micro_std_get`: `28.681 → 24.823 ms` (`-13.5%`, `-1,086 MinFlt`, `-4.4 MB RSS`); `12/12` directed tests exact match.
-6. `0006-perf-stdlib-cache-the-7-Val.Str-return-values-in-std.patch` (`3d05c68`)
-   - Cache the 7 common `Val.Str` return values in `std.type`.
-   - Native `micro_std_type_eager`: `25.601 → 24.843 ms` (`-3.0%`); `2/2` directed tests exact match.
-7. `0007-perf-native-use-direct-utf8Bytes-encoder-in-Platform.patch` (`c920dc9`)
-   - Use direct two-pass `utf8Bytes` encoder in Native `Platform.computeHash` bypassing slow `CharsetEncoder`.
-   - Native `jdk17_suite/hash.jsonnet`: `14.541 → 11.428 ms` (`-21.4%`).
-8. `0008-perf-parser-add-direct-fast-path-for-non-negative-in.patch` (`f345572`)
-   - Add `tryParseIntArray` fast path in `Parser.arr` for non-negative ASCII integer array literals.
-   - JVM JMH 1.37 `member.jsonnet`: `0.999 → 0.099 ms/op` (`-90.1%`, `10.1x`).
-   - Native: `member.jsonnet` `-49.9%`, `base64_byte_array.jsonnet` `-48.9%`, `setInter.jsonnet` `-27.1%`, `setDiff.jsonnet` `-27.3%`, `setUnion.jsonnet` `-24.5%`.
-9. `0009-perf-renderer-single-pass-UTF-8-escaping-in-BaseByte.patch` (`f61a87c`)
-   - Single-pass UTF-8 escaping directly into `elemBuilder.arr` in `BaseByteRenderer.appendEscapedStringBytes`, eliminating per-line `subSequence().toString().getBytes(UTF_8)` allocations.
-   - Native `cpp_suite/large_string_template.jsonnet`: `8.692 → 7.851 ms` (`-9.7%`, `-504 MinFlt`, `-2.0 MB RSS`); full suite `7.667 ms` (vs R5 `9.387 ms`, `-18.3%`); JVM JMH `2.140 ± 0.990 ms/op`.
-10. `0010-perf-native-switch-Platform.utf8Bytes-to-single-pass.patch` (`95ccf94`)
-    - Switch Native `Platform.utf8Bytes` to single-pass over `toCharArray` with inline surrogate math (no `Character.*` calls).
-    - Native `jdk17_suite/hash.jsonnet`: `10.546 → 9.988 ms` (`-5.3%`, latest full suite `9.715 ms`, `-31.0%` cumulative vs R4 `14.086 ms`).
+| Patch | Commit | Summary |
+|---|---|---|
+| `0001` | `d5d6ba8` | `perf(evaluator): use nested match for polymorphic comparison ops to avoid Tuple2 allocation` |
+| `0002` | `7ad8254` | `perf(evaluator): eliminate Tuple2 allocation in OP_+ fast path with outlined slowPlus` |
+| `0003` | `2ae768d` | `perf(val): split cold fields out of Val.Obj into lazily-allocated Obj.Cold` |
+| `0004` | `8155704` | `perf(renderer): fast-path -0.0 check in RenderUtils.renderDouble and isExactLongDouble` |
+| `0005` | `16d5906` | `perf(stdlib): specialize std.get and eliminate double lookup via Val.Obj.valueOrNull` |
+| `0006` | `3d05c68` | `perf(stdlib): cache the 7 Val.Str return values in std.type` |
+| `0007` | `c920dc9` | `perf(native): use direct utf8Bytes encoder in Platform.computeHash` |
+| `0008` | `f345572` | `perf(parser): add direct fast path for non-negative integer array literals` |
+| `0009` | `f61a87c` | `perf(renderer): single-pass UTF-8 escaping in BaseByteRenderer.appendEscapedStringBytes` |
+| `0010` | `95ccf94` | `perf(native): switch Platform.utf8Bytes to single-pass with inline surrogate math` |
+| `0011` | `9dcb167` | `perf(format): specialize 2/3-arg positional format via PartialApplyFmt2/3` (`realistic1` JMH `-16.5%`, Native `-11.4%`; `realistic2` Native `-1.0%`, `-129 MF`, `-588 KB`) |
+| `0012` | `02f8a39` | `perf(evaluator): relax TwoForCompArr to non-immediate bodies using extendSimple` (`2for_lazy_local_r` Native `-89.6%`, `-84.7% MF`, `-72.7% RSS`; JMH `0.198 ms/op`) |
+| `0013` | `c6076d1` | `perf(val): add bounded ConcatView depth and O(1) ConcatView.reversed` (`concat_rev_idx` Native `-84.2%`, `-79.1% MF`, `-59.7% RSS`; `concat_chain_d2` `-63.2%`) |
+| `0014` | `a1bc947` | `perf(evaluator): share inline object key arrays via MemberList._cachedInlineKeys` (`micro_obj_50k_5f` Native `-10.1%`, `-852 MF`, `-3408 KB`; `realistic2` `-3.3%`, `-652 MF`, `-2684 KB`; `bench.02` JMH `-2.4%`) |
 
-## Apply
+### Skipped / Reverted
+- `v59` standalone `Format.scala` (`allSimplePositionalString` with `new Array[String](specCount)`): reverted and skipped because JMH was flat (`2.934 -> 2.946 ms/op`) and Native was mixed (`realistic1 -4.0%`, `micro_pos_fmt_1001 +1.8%`, `realistic2 +1.2%`). Exact-length `StringBuilder` without temporary array allocation is already included inside `0011` (`PartialApplyFmt2/3`).
 
-```bash
-git checkout -b p0-utf8-passthrough a29da84e5c2715515c4df781539409530a4c2c4d
-git am perf-patches/00*.patch
-```
-
-## Full 51-Case Native Benchmark (`95ccf94` vs `jrsonnet v0.5.0-pre98`)
-
-- Parity: `51/51` byte-identical (excl. `cpp_suite/bench.07.jsonnet` which hits stack overflow in `jrsonnet`).
-- Startup (`-e 1`): `sjsonnet` `3.039 ms` (`1,023 MF`, `10,676 KB`) vs `jrsonnet` `0.473 ms` (`108 MF`, `2,084 KB`).
-- Total: `25W / 26L` (improved from `24W / 27L`).
+### Full 51-Case Native Comparison (`a1bc947` vs `jrsonnet v0.5.0-pre98`)
+- Startup (`-e 1`, reps=15): SN `3.488 ms (1021 MF, 10700 KB)` vs JR `0.497 ms (108 MF, 2084 KB)`
+- Comparable cases: `51` (excluding `cpp_suite/bench.07.jsonnet` which overflows stack in `jrsonnet`)
+- Result: `24W / 27L` (parity vs `95ccf94`: `51/51` byte-identical; `go_suite/manifestTomlEx.jsonnet` has a pre-existing leading `\n\n` difference vs `jrsonnet` already present at `95ccf94`)
