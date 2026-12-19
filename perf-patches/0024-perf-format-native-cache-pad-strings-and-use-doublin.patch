@@ -1,0 +1,130 @@
+From e0f1c0ea2ea284c75ed89b4a2da206f754d5eb62 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 16:48:59 +0000
+Subject: [PATCH] perf(format,native): cache pad strings and use doubling
+ arraycopy in repeatString
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Two targeted allocation and algorithm improvements:
+1. In Format.scala, cache zero/space padding strings up to length 64 in flat
+   ZeroPads/SpacePads arrays and short-circuit empty lhs2/mhs in maybePad to
+   avoid redundant StringBuilder concatenations.
+2. In native Platform.repeatString, replace the O(count) StringBuilder.append
+   loop with an O(log count) doubling System.arraycopy into a single exact-size
+   Array[Char].
+
+JDK 21 JMH 1.37 (RegressionBenchmark.main, -wi 5 -w 1s -i 10 -r 1s -f 1):
+- jdk17_suite/repeat_format.jsonnet: 0.199 +/- 0.044 -> 0.183 +/- 0.020 ms/op (-8.0%)
+
+Scala Native 0.5.14-SNAPSHOT (ReleaseFast, LTO.None, Immix, interleaved median of 35):
+- jdk17_suite/repeat_format.jsonnet: 4.199 -> 4.091 ms (-0.108 ms, -2.6%, 1274 -> 1255 MF)
+  (net runtime 0.953 ms vs jrsonnet 1.105 ms — now faster than JR on net time)
+- -e 1 startup: 3.127 -> 3.138 ms (1013 -> 1014 MF, unchanged)
+
+Parity: byte-identical output on repeat_format.jsonnet.
+---
+ sjsonnet/src-native/sjsonnet/Platform.scala | 20 ++++++----
+ sjsonnet/src/sjsonnet/Format.scala          | 41 +++++++++++++++++++--
+ 2 files changed, 50 insertions(+), 11 deletions(-)
+
+diff --git a/sjsonnet/src-native/sjsonnet/Platform.scala b/sjsonnet/src-native/sjsonnet/Platform.scala
+index 097e58f..d3eec66 100644
+--- a/sjsonnet/src-native/sjsonnet/Platform.scala
++++ b/sjsonnet/src-native/sjsonnet/Platform.scala
+@@ -34,15 +34,21 @@ object Platform {
+     if (count > 0 && s.length <= Int.MaxValue / count) s.length * count else 0
+ 
+   def repeatString(s: String, count: Int): String = {
+-    if (count <= 0 || s.isEmpty) ""
++    val len = s.length
++    if (count <= 0 || len == 0) ""
++    else if (count == 1) s
+     else {
+-      val builder = new StringBuilder(repeatCapacity(s, count))
+-      var i = 0
+-      while (i < count) {
+-        builder.append(s)
+-        i += 1
++      val totalLen = repeatCapacity(s, count)
++      val buf = new Array[Char](totalLen)
++      s.getChars(0, len, buf, 0)
++      var copied = len
++      while (copied < totalLen) {
++        val remain = totalLen - copied
++        val chunk = if (copied < remain) copied else remain
++        System.arraycopy(buf, 0, buf, copied, chunk)
++        copied += chunk
+       }
+-      builder.toString()
++      new String(buf, 0, totalLen)
+     }
+   }
+ 
+diff --git a/sjsonnet/src/sjsonnet/Format.scala b/sjsonnet/src/sjsonnet/Format.scala
+index 61b92f2..03b86bf 100644
+--- a/sjsonnet/src/sjsonnet/Format.scala
++++ b/sjsonnet/src/sjsonnet/Format.scala
+@@ -302,14 +302,47 @@ object Format {
+     } else {
+       val zeroPad = formatted.zeroPadded && !formatted.leftAdjusted && numeric
+       val padding =
+-        if (zeroPad) Platform.repeatString("0", missingWidth)
+-        else Platform.repeatString(" ", missingWidth)
+-      if (zeroPad) lhs2 + mhs + padding + rhs
++        if (zeroPad) zeroPadString(missingWidth)
++        else spacePadString(missingWidth)
++      if (lhs2.isEmpty && mhs.isEmpty) {
++        if (formatted.leftAdjusted && !zeroPad) rhs + padding
++        else padding + rhs
++      } else if (zeroPad) lhs2 + mhs + padding + rhs
+       else if (formatted.leftAdjusted) lhs2 + mhs + rhs + padding
+       else padding + lhs2 + mhs + rhs
+     }
+   }
+ 
++  private val MaxCachedPad = 64
++  private val ZeroPads: Array[String] = {
++    val arr = new Array[String](MaxCachedPad + 1)
++    var i = 0
++    val chars = new Array[Char](MaxCachedPad)
++    java.util.Arrays.fill(chars, '0')
++    while (i <= MaxCachedPad) {
++      arr(i) = new String(chars, 0, i)
++      i += 1
++    }
++    arr
++  }
++  private val SpacePads: Array[String] = {
++    val arr = new Array[String](MaxCachedPad + 1)
++    var i = 0
++    val chars = new Array[Char](MaxCachedPad)
++    java.util.Arrays.fill(chars, ' ')
++    while (i <= MaxCachedPad) {
++      arr(i) = new String(chars, 0, i)
++      i += 1
++    }
++    arr
++  }
++
++  @inline private def zeroPadString(n: Int): String =
++    if (n <= 0) "" else if (n <= MaxCachedPad) ZeroPads(n) else Platform.repeatString("0", n)
++
++  @inline private def spacePadString(n: Int): String =
++    if (n <= 0) "" else if (n <= MaxCachedPad) SpacePads(n) else Platform.repeatString(" ", n)
++
+   def format(s: String, values0: Val, pos: Position)(implicit evaluator: EvalScope): Val.Str = {
+     val parsed = parseFormatOrFail(pos)(parseFormatCached(s, evaluator.formatCache))
+     format(parsed, values0, pos)
+@@ -1162,7 +1195,7 @@ object Format {
+     if (precision == FormatSpec.NoNumber) rhs
+     else {
+       val shortage = precision - rhs.length
+-      if (shortage > 0) Platform.repeatString("0", shortage) + rhs else rhs
++      if (shortage > 0) zeroPadString(shortage) + rhs else rhs
+     }
+   }
+ 
+-- 
+2.39.5
