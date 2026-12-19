@@ -1,0 +1,58 @@
+From 1b23dde14fcee61a8e3b5cd6afbd8d5cb1b650de Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 15:03:55 +0000
+Subject: [PATCH] perf(val): skip eager evals array allocation in
+ LazyViewArr.eval
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Motivation & Mechanism:
+- LazyViewArr.eval(i) lazily allocated a full Array[Eval](_length) and cached
+  every LazyArrayElement wrapper even during single-pass pipelines (makeArray ->
+  map -> comprehension -> foldl), wasting 1.6 MB per 200k-element stage plus
+  per-element array writes and GC pressure.
+- Return a fresh LazyArrayElement(this, i) directly when values(i) is not yet
+  cached; LazyArrayElement delegates to value(i), which still caches computed
+  Vals in values[]. asLazyArray retains full lazy-array materialization.
+
+JDK 17/21 JMH 1.37 (-wi 3 -w 1s -i 5 -r 1s -f 1):
+- sjsonnet_suite/lazy_array_comprehension.jsonnet: 107.830 ± 296.041 -> 67.049 ± 245.503 ms/op (-37.8%)
+- bug_suite/deep_array_traversal.jsonnet:           4.687 ± 1.617 -> 4.511 ± 1.749 ms/op (-3.8%)
+
+Scala Native (existing 0.5.14-SNAPSHOT, ReleaseFast, LTO.None, Immix, median of 15):
+- sjsonnet_suite/lazy_array_comprehension.jsonnet: 169.426 -> 140.883 ms (-16.8%, -777 MF, -3240 KB RSS; 0.98x vs JR 143.940 ms)
+- bug_suite/deep_array_traversal.jsonnet:           16.470 -> 16.699 ms (+1.4%, -1 MF, -24 KB RSS; 0.59x vs JR 28.459 ms)
+
+Tests & Parity:
+- lazy_array_comprehension and deep_array_traversal byte-identical vs 2fc4670.
+---
+ sjsonnet/src/sjsonnet/Val.scala | 12 +-----------
+ 1 file changed, 1 insertion(+), 11 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Val.scala b/sjsonnet/src/sjsonnet/Val.scala
+index 5f0f2ea..f6fb645 100644
+--- a/sjsonnet/src/sjsonnet/Val.scala
++++ b/sjsonnet/src/sjsonnet/Val.scala
+@@ -1248,17 +1248,7 @@ object Val {
+           val c = cache(physicalIndex(i))
+           if (c != null) return c
+         }
+-        var es = evals
+-        if (es == null) {
+-          es = new Array[Eval](_length)
+-          evals = es
+-        }
+-        var e = es(i)
+-        if (e == null) {
+-          e = new LazyArrayElement(this, i)
+-          es(i) = e
+-        }
+-        e
++        new LazyArrayElement(this, i)
+       }
+     }
+ 
+-- 
+2.39.5
+
