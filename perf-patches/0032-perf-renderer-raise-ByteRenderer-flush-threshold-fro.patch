@@ -1,0 +1,36 @@
+From e2decc568dbd3231e74db809ed521fc95cd1b5e3 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 22:33:56 +0000
+Subject: [PATCH] perf(renderer): raise ByteRenderer flush threshold from 8KB
+ to 64KB
+
+Batch more JSON output in elemBuilder before flushing to OutputStream
+while depth > 0, cutting write calls ~8x on large documents (e.g.
+realistic2.jsonnet's 28.58 MB output: ~3,500 -> ~440 flushes).
+
+Benchmarks (vs 704e67a):
+- JDK 21 JMH 1.37 RegressionBenchmark (-wi 5 -i 10 -Xmx4G):
+  - cpp_suite/realistic2.jsonnet: 43.555 -> 41.964 ms/op (-1.591 ms/op, -3.65%)
+- Scala Native 0.5.14-SNAPSHOT Immix (interleaved n=31):
+  - cpp_suite/realistic2.jsonnet: 192.033 -> 189.604 ms (-2.429 ms, -1.27%)
+  - cpp_suite/gen_big_object.jsonnet: 8.051 -> 7.997 ms (-0.67%)
+  - sjsonnet_suite/lazy_array_comprehension.jsonnet: 116.561 -> 115.944 ms (-0.53%)
+---
+ sjsonnet/src/sjsonnet/BaseByteRenderer.scala | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/sjsonnet/src/sjsonnet/BaseByteRenderer.scala b/sjsonnet/src/sjsonnet/BaseByteRenderer.scala
+index 1214aab..7392bc5 100644
+--- a/sjsonnet/src/sjsonnet/BaseByteRenderer.scala
++++ b/sjsonnet/src/sjsonnet/BaseByteRenderer.scala
+@@ -31,7 +31,7 @@ class BaseByteRenderer[T <: java.io.OutputStream](
+   private val longScratchBuf: Array[Byte] = new Array[Byte](FastLongRenderer.MaxLongChars)
+ 
+   def flushByteBuilder(): Unit = {
+-    elemBuilder.writeOutToIfLongerThan(out, if (depth == 0) 0 else 8192)
++    elemBuilder.writeOutToIfLongerThan(out, if (depth == 0) 0 else 65536)
+   }
+ 
+   protected var depth: Int = 0
+-- 
+2.39.5
