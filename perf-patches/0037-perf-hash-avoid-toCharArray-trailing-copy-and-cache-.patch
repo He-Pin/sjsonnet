@@ -1,0 +1,148 @@
+From 9ab5a17c88574893182b353f23896253f245b5ec Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sun, 20 Dec 2026 13:13:03 +0000
+Subject: [PATCH] perf(hash): avoid toCharArray/trailing copy and cache last
+ UTF-8 buffer per thread
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Keep scala-native-crypto::0.4.0 intact while eliminating redundant UTF-8
+encoding and allocations across consecutive std.md5/sha1/sha256/sha512/sha3
+calls on the same string:
+- Add a 1-entry ThreadLocal (lastStr eq, lastBytes, lastLen) cache
+  (bounded to <= 256K chars).
+- On Native, read s.charAt(i) directly instead of s.toCharArray, reuse
+  the thread-local byte buffer, and pass (bytes, 0, len) to md.update to
+  eliminate the trailing Arrays.copyOf.
+
+Benchmarks (vs 486c7f3, byte-exact parity):
+- JDK 21 JMH 1.37 RegressionBenchmark (-wi 5 -i 8 -prof gc):
+  - jdk17_suite/hash.jsonnet: 3.192 ± 0.144 -> 2.671 ± 0.067 ms/op (-16.3%)
+  - gc.alloc.rate.norm: 3.80 -> 2.64 MB/op (-1.16 MB/op, -30.6%)
+- Scala Native 0.5.14-SNAPSHOT Immix (interleaved n=31 vs jrsonnet):
+  - jdk17_suite/hash.jsonnet: 8.117 -> 7.149 ms (-0.967 ms, -11.9%, -121 MF)
+  - net gap vs JR: +3.426 -> +2.445 ms (-0.981 ms, -28.6%)
+---
+ sjsonnet/src-jvm/sjsonnet/Platform.scala    | 21 ++++++++++-
+ sjsonnet/src-native/sjsonnet/Platform.scala | 41 +++++++++++++++------
+ 2 files changed, 50 insertions(+), 12 deletions(-)
+
+diff --git a/sjsonnet/src-jvm/sjsonnet/Platform.scala b/sjsonnet/src-jvm/sjsonnet/Platform.scala
+index a5682c8..dbd5e26 100644
+--- a/sjsonnet/src-jvm/sjsonnet/Platform.scala
++++ b/sjsonnet/src-jvm/sjsonnet/Platform.scala
+@@ -514,10 +514,29 @@ object Platform {
+   private val sha512Digest = newDigestTL("SHA-512")
+   private val sha3Digest = newDigestTL("SHA3-512")
+ 
++  private final class HashUtf8Cache {
++    var lastStr: String = _
++    var lastBytes: Array[Byte] = _
++  }
++
++  private val hashUtf8Cache = ThreadLocal.withInitial(() => new HashUtf8Cache)
++  private final val MaxCachedHashStrLen = 256 * 1024
++
+   private def computeHash(tl: ThreadLocal[java.security.MessageDigest], s: String): String = {
+     val md = tl.get()
+     md.reset()
+-    Hex.encode(md.digest(s.getBytes(UTF_8)))
++    val cache = hashUtf8Cache.get()
++    val bytes =
++      if (cache.lastStr eq s) cache.lastBytes
++      else {
++        val b = s.getBytes(UTF_8)
++        if (s.length <= MaxCachedHashStrLen) {
++          cache.lastStr = s
++          cache.lastBytes = b
++        }
++        b
++      }
++    Hex.encode(md.digest(bytes))
+   }
+ 
+   def md5(s: String): String = computeHash(md5Digest, s)
+diff --git a/sjsonnet/src-native/sjsonnet/Platform.scala b/sjsonnet/src-native/sjsonnet/Platform.scala
+index d3eec66..27be87f 100644
+--- a/sjsonnet/src-native/sjsonnet/Platform.scala
++++ b/sjsonnet/src-native/sjsonnet/Platform.scala
+@@ -487,17 +487,23 @@ object Platform {
+    * `String.getBytes(UTF_8)`. Produces bytes identical to `s.getBytes(UTF_8)`, including replacing
+    * lone surrogates with U+FFFD.
+    */
+-  private def utf8Bytes(s: String): Array[Byte] = {
++  private final class HashUtf8Cache {
++    var lastStr: String = _
++    var lastBytes: Array[Byte] = _
++    var lastLen: Int = 0
++  }
++
++  private val hashUtf8Cache = ThreadLocal.withInitial(() => new HashUtf8Cache)
++  private final val MaxCachedHashStrLen = 256 * 1024
++
++  private def encodeUtf8Into(s: String, reuse: Array[Byte]): (Array[Byte], Int) = {
+     val len = s.length
+-    if (len == 0) return new Array[Byte](0)
+-    // Single-pass UTF-8 encode over char array with inline surrogate math (no Character.* calls).
+-    // Most strings are ASCII or <= ~2x char length; start at len and grow on demand only for non-ASCII.
+-    val chars = s.toCharArray
+-    var out = new Array[Byte](len)
++    if (len == 0) return (new Array[Byte](0), 0)
++    var out = if (reuse != null && reuse.length >= len) reuse else new Array[Byte](len)
+     var pos = 0
+     var i = 0
+     while (i < len) {
+-      val c = chars(i)
++      val c = s.charAt(i)
+       if (c < 0x80) {
+         if (pos == out.length) out = java.util.Arrays.copyOf(out, out.length + (len - i) + 16)
+         out(pos) = c.toByte
+@@ -508,12 +514,12 @@ object Platform {
+         out(pos + 1) = (0x80 | (c & 0x3f)).toByte
+         pos += 2
+       } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len && {
+-          val low = chars(i + 1)
++          val low = s.charAt(i + 1)
+           low >= 0xdc00 && low <= 0xdfff
+         }
+       ) {
+         if (pos + 4 > out.length) out = java.util.Arrays.copyOf(out, out.length + (len - i) * 2 + 16)
+-        val cp = 0x10000 + ((c - 0xd800) << 10) + (chars(i + 1) - 0xdc00)
++        val cp = 0x10000 + ((c - 0xd800) << 10) + (s.charAt(i + 1) - 0xdc00)
+         out(pos) = (0xf0 | (cp >> 18)).toByte
+         out(pos + 1) = (0x80 | ((cp >> 12) & 0x3f)).toByte
+         out(pos + 2) = (0x80 | ((cp >> 6) & 0x3f)).toByte
+@@ -535,7 +541,7 @@ object Platform {
+       }
+       i += 1
+     }
+-    if (pos == out.length) out else java.util.Arrays.copyOf(out, pos)
++    (out, pos)
+   }
+ 
+   private def newDigestTL(algorithm: String): ThreadLocal[java.security.MessageDigest] =
+@@ -550,7 +556,20 @@ object Platform {
+   private def computeHash(tl: ThreadLocal[java.security.MessageDigest], s: String): String = {
+     val md = tl.get()
+     md.reset()
+-    Hex.encode(md.digest(utf8Bytes(s)))
++    val cache = hashUtf8Cache.get()
++    val (bytes, len) =
++      if (cache.lastStr eq s) (cache.lastBytes, cache.lastLen)
++      else {
++        val (buf, n) = encodeUtf8Into(s, if (s.length <= MaxCachedHashStrLen) cache.lastBytes else null)
++        if (s.length <= MaxCachedHashStrLen) {
++          cache.lastStr = s
++          cache.lastBytes = buf
++          cache.lastLen = n
++        }
++        (buf, n)
++      }
++    md.update(bytes, 0, len)
++    Hex.encode(md.digest())
+   }
+ 
+   def md5(s: String): String = computeHash(md5Digest, s)
+-- 
+2.39.5
