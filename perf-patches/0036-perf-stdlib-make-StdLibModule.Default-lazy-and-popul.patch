@@ -1,0 +1,135 @@
+From 486c7f30c9ded2de01a05a3bbd77de87528354f6 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sun, 20 Dec 2026 12:51:40 +0000
+Subject: [PATCH] perf(stdlib): make StdLibModule.Default lazy and populate
+ module map directly
+
+- Change StdLibModule.Default to lazy val so CLI entry points passing a
+  custom StdLibModule(nativeFunctions = ...) no longer initialize a
+  duplicate default stdlib object on startup.
+- Keep raw module function sequences and populate Val.Obj maps directly
+  in StdLibModule.module (making functions lazy val), eliminating two
+  intermediate ~120-entry immutable HashMap allocations at startup.
+
+Benchmarks (vs 74cb9d2, Scala Native 0.5.14-SNAPSHOT Immix, n=41):
+- startup -e 1: 2.922 ms (1,170 MF) -> 2.835 ms (1,133 MF) (-3.0%, -37 MF)
+- Optimized binary: 3,104/13,045 -> 3,096/12,995 classes/methods (-8/-50)
+- Full 51-case net runtime: 50W/1L (parity 50/51)
+---
+ .../src/sjsonnet/stdlib/StdLibModule.scala    | 98 +++++++++++++------
+ 1 file changed, 68 insertions(+), 30 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/stdlib/StdLibModule.scala b/sjsonnet/src/sjsonnet/stdlib/StdLibModule.scala
+index c0358d2..ee64dc6 100644
+--- a/sjsonnet/src/sjsonnet/stdlib/StdLibModule.scala
++++ b/sjsonnet/src/sjsonnet/stdlib/StdLibModule.scala
+@@ -23,20 +23,49 @@ final class StdLibModule(
+ 
+-  // All functions including native and additional functions
+-  val functions: Map[String, Val.Func] = allModuleFunctions ++
+-    additionalStdFunctions +
+-    ("native" -> nativeFunction) +
+-    ("trace" -> traceFunction) +
+-    ("extVar" -> extVarFunction)
++  // Built lazily so callers that only read `module` skip allocating intermediate HashMaps.
++  lazy val functions: Map[String, Val.Func] = {
++    val b = Map.newBuilder[String, Val.Func]
++    for (seq <- allModuleFunctionSeqs; kv <- seq) b += kv
++    b ++= additionalStdFunctions
++    b += ("native" -> nativeFunction)
++    b += ("trace" -> traceFunction)
++    b += ("extVar" -> extVarFunction)
++    b.result()
++  }
+ 
+-  val module: Val.Obj = Val.Obj.mkWithConstCache(
+-    null,
+-    functions.size + additionalStdMembers.size,
+-    functions.view.map { case (k, v) =>
+-      (
+-        k,
+-        new Val.Obj.ConstMember(false, Visibility.Hidden, v)
+-      )
+-    },
+-    additionalStdMembers
+-  )
++  val module: Val.Obj = {
++    val sizeHint =
++      allModuleFunctionCount + additionalStdFunctions.size + 3 + additionalStdMembers.size
++    val m = Util.preSizedJavaLinkedHashMap[String, Val.Obj.Member](sizeHint)
++    val cache = Util.preSizedJavaHashMap[Any, Val](sizeHint)
++    @inline def putFn(k: String, v: Val.Func): Unit = {
++      m.put(k, new Val.Obj.ConstMember(false, Visibility.Hidden, v))
++      cache.put(k, v)
++    }
++    var i = 0
++    val seqs = allModuleFunctionSeqs
++    while (i < seqs.length) {
++      val it = seqs(i).iterator
++      while (it.hasNext) {
++        val kv = it.next()
++        putFn(kv._1, kv._2)
++      }
++      i += 1
++    }
++    if (additionalStdFunctions.nonEmpty) {
++      val it = additionalStdFunctions.iterator
++      while (it.hasNext) {
++        val kv = it.next()
++        putFn(kv._1, kv._2)
++      }
++    }
++    putFn("native", nativeFunction)
++    putFn("trace", traceFunction)
++    putFn("extVar", extVarFunction)
++    val mit = additionalStdMembers.iterator
++    while (mit.hasNext) {
++      val kv = mit.next()
++      m.put(kv._1, kv._2)
++    }
++    new Val.Obj(null, m, false, null, null, cache, null)
++  }
+ }
+@@ -54,14 +83,23 @@ final class StdLibModule(
+ object StdLibModule {
+-  // Combine all functions from all modules
+-  private val allModuleFunctions: Map[String, Val.Func] = (
+-    ArrayModule.functions ++
+-      StringModule.functions ++
+-      ObjectModule.functions ++
+-      MathModule.functions ++
+-      TypeModule.functions ++
+-      EncodingModule.functions ++
+-      ManifestModule.functions ++
+-      SetModule.functions ++
+-      NativeRegex.functions
+-  ).toMap
++  // Keep raw module function sequences to avoid intermediate immutable Map allocations at startup.
++  private val allModuleFunctionSeqs: Array[Seq[(String, Val.Func)]] = Array(
++    ArrayModule.functions,
++    StringModule.functions,
++    ObjectModule.functions,
++    MathModule.functions,
++    TypeModule.functions,
++    EncodingModule.functions,
++    ManifestModule.functions,
++    SetModule.functions,
++    NativeRegex.functions
++  )
++  private val allModuleFunctionCount: Int = {
++    var total = 0
++    var i = 0
++    while (i < allModuleFunctionSeqs.length) {
++      total += allModuleFunctionSeqs(i).size
++      i += 1
++    }
++    total
++  }
+ 
+@@ -137,3 +175,3 @@ object StdLibModule {
+    */
+-  val Default = new StdLibModule()
++  lazy val Default = new StdLibModule()
+ }
+-- 
+2.39.5
