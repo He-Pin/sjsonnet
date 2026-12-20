@@ -1,0 +1,98 @@
+From d81c9eb3b07d1814d274b79536ee0474d3681d4c Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sat, 19 Dec 2026 22:44:25 +0000
+Subject: [PATCH] perf(stdlib): specialize std.foldl(function(acc, x) acc + x,
+ arr, num)
+
+Add FoldlAdd specialization in Foldl.specialize to run an unboxed Double
+accumulation loop when init is Val.Num and elements are Val.Num, falling
+back cleanly to func.apply2 on any non-numeric element. Preserves exact
+NaN/Overflow checks per step and eliminates 200K Val.Num allocations and
+200K closure dispatches on lazy_array_comprehension.jsonnet.
+
+Benchmarks (vs e2decc5):
+- JDK 21 JMH 1.37 RegressionBenchmark (-wi 5 -i 8 -prof gc):
+  - lazy_array_comprehension: 15.200 -> 11.187 ms/op (-26.4%)
+  - gc.alloc.rate.norm: 50.48 -> 32.88 MB/op (-17.60 MB/op, -34.9%)
+- Scala Native 0.5.14-SNAPSHOT Immix (interleaved n=25):
+  - lazy_array_comprehension: 107.665 -> 66.662 ms (-41.003 ms, -38.08%)
+- Full 51-case scoreboard vs jrsonnet v0.5.0-pre98 (median of 15):
+  - lazy_array_comprehension: 105.248 -> 71.128 ms (0.48x JR 149.049 ms)
+  - Total SN/JR ratio: 0.392x -> 0.376x (2.66x faster; Parity: 50/51)
+---
+ .../src/sjsonnet/stdlib/ArrayModule.scala     | 61 +++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+
+diff --git a/sjsonnet/src/sjsonnet/stdlib/ArrayModule.scala b/sjsonnet/src/sjsonnet/stdlib/ArrayModule.scala
+index c7e9443..95c9766 100644
+--- a/sjsonnet/src/sjsonnet/stdlib/ArrayModule.scala
++++ b/sjsonnet/src/sjsonnet/stdlib/ArrayModule.scala
+@@ -829,2 +829,3 @@ object ArrayModule extends AbstractFunctionModule {
+         case f: Expr.Function if isObjectMergeFoldl(f) => (FoldlObjectMerge, args)
++        case f: Expr.Function if isAddFoldl(f)         => (FoldlAdd, args)
+         case _                                         => null
+@@ -1069,2 +1070,62 @@ object ArrayModule extends AbstractFunctionModule {
+ 
++  private def isAddFoldl(f: Expr.Function): Boolean = {
++    val params = f.params
++    if (params.names.length != 2) return false
++    val defs = params.defaultExprs
++    if (defs != null && (defs(0) != null || defs(1) != null)) return false
++    val base = f.paramBaseIdx
++    if (base < 0) return false
++    f.body match {
++      case bop: Expr.BinaryOp if bop.op == Expr.BinaryOp.OP_+ =>
++        (bop.lhs, bop.rhs) match {
++          case (l: Expr.ValidId, r: Expr.ValidId) =>
++            (l.nameIdx == base && r.nameIdx == base + 1) ||
++            (l.nameIdx == base + 1 && r.nameIdx == base)
++          case _ => false
++        }
++      case _ => false
++    }
++  }
++
++  private object FoldlAdd extends Val.Builtin3("foldl", "func", "arr", "init") {
++    override def staticSafe: Boolean = false
++
++    def evalRhs(_func: Eval, arr: Eval, init: Eval, ev: EvalScope, pos: Position): Val = {
++      val func = _func.value.asFunc
++      (arr.value, init.value) match {
++        case (a: Val.Arr, initNum: Val.Num) =>
++          val direct = a.directBackingArray
++          val len = if (direct == null) a.length else direct.length
++          val noOff = pos.noOffset
++          var acc = initNum.rawDouble
++          var i = 0
++          while (i < len) {
++            val elem = if (direct == null) a.value(i) else direct(i).value
++            elem match {
++              case n: Val.Num =>
++                acc += n.rawDouble
++                if (java.lang.Double.isNaN(acc)) Error.fail("Not a number", noOff)(ev)
++                if (java.lang.Double.isInfinite(acc)) Error.fail("Overflow", noOff)(ev)
++              case other =>
++                var current = func.apply2(Val.Num(pos, acc), other, noOff)(
++                  ev,
++                  TailstrictModeDisabled
++                )
++                i += 1
++                while (i < len) {
++                  val e = if (direct == null) a.eval(i) else direct(i)
++                  current = func.apply2(current, e, noOff)(ev, TailstrictModeDisabled)
++                  i += 1
++                }
++                return current
++            }
++            i += 1
++          }
++          Val.Num(pos, acc)
++        case _ =>
++          Foldl.evalRhs(_func, arr, init, ev, pos)
++      }
++    }
++  }
++
+   /**
+-- 
+2.39.5
