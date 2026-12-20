@@ -1,0 +1,154 @@
+From 74cb9d2d8b3b5d840a0ada88478737ec18ef6c01 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sun, 20 Dec 2026 02:13:19 +0000
+Subject: [PATCH] perf(array): add RangeArr fast path for identity makeArray
+ and AffineMappedArr for linear map
+
+- std.makeArray(sz, function(i) i) now returns Val.Arr.range(pos, 0, sz)
+  in O(1), avoiding the O(n) cachedValues array, boxed Val.Num entries,
+  and per-element closure dispatch.
+- std.map(function(x) x * scale + offset, arr) for large arrays (>=
+  LAZY_VIEW_THRESHOLD) now returns AffineMappedArr extending PureIndexedArr
+  (uncached), reading RangeArr.doubleAt directly when backed by a compact
+  RangeArr and falling back cleanly to func.apply1 on non-numeric elements
+  or NaN/Overflow.
+
+Benchmarks (vs d81c9eb):
+- JDK 21 JMH 1.37 RegressionBenchmark (-wi 5 -i 8 -prof gc):
+  - lazy_array_comprehension: 11.187 -> 2.822 ms/op (-74.8%, 3.96x faster)
+  - gc.alloc.rate.norm: 32.88 -> 10.48 MB/op (-22.39 MB/op, -68.1%)
+- Scala Native 0.5.14-SNAPSHOT Immix (interleaved n=25):
+  - lazy_array_comprehension: 67.065 -> 19.297 ms (-47.768 ms, -71.23%, 3.48x faster)
+---
+ sjsonnet/src/sjsonnet/Val.scala               | 53 +++++++++++++++++++
+ .../src/sjsonnet/stdlib/ArrayModule.scala     | 34 +++++++++++-
+ 2 files changed, 85 insertions(+), 2 deletions(-)
+
+diff --git a/sjsonnet/src/sjsonnet/Val.scala b/sjsonnet/src/sjsonnet/Val.scala
+index f6fb645..531cd43 100644
+--- a/sjsonnet/src/sjsonnet/Val.scala
++++ b/sjsonnet/src/sjsonnet/Val.scala
+@@ -1351,6 +1351,47 @@ object Val {
+    * the array level avoids allocating one LazyApply1 per source element and lets direct value(i)
+    * users run through a small monomorphic loop.
+    */
++  /**
++   * Uncached pure lazy view for std.map(function(x) x * scale + offset, arr).
++   * Eliminates the O(n) value cache array, LazyArrayElement thunks, and closure dispatch
++   * when all elements are numbers; falls back to func.apply1 on any non-numeric element
++   * or overflow/NaN.
++   */
++  private final class AffineMappedArr(
++      pos0: Position,
++      source: Arr,
++      func: Func,
++      scale: Double,
++      offset: Double,
++      callPos: Position,
++      ev: EvalScope)
++      extends PureIndexedArr(pos0, source.length) {
++    private val sourceRange: RangeArr = source match {
++      case r: RangeArr if r.isCompactRange => r
++      case _                               => null
++    }
++
++    protected def computeValue(i: Int): Val = {
++      val sr = sourceRange
++      if (sr != null) {
++        val r = sr.doubleAt(i) * scale + offset
++        if (!java.lang.Double.isNaN(r) && !java.lang.Double.isInfinite(r))
++          return Val.cachedNum(pos0, r)
++        func.apply1(sr.value(i), callPos)(ev, TailstrictModeDisabled)
++      } else {
++        source.value(i) match {
++          case n: Val.Num =>
++            val r = n.rawDouble * scale + offset
++            if (!java.lang.Double.isNaN(r) && !java.lang.Double.isInfinite(r))
++              return Val.cachedNum(pos0, r)
++            func.apply1(n, callPos)(ev, TailstrictModeDisabled)
++          case other =>
++            func.apply1(other, callPos)(ev, TailstrictModeDisabled)
++        }
++      }
++    }
++  }
++
+   private final class MappedArr(
+       pos0: Position,
+       private var source: Arr,
+@@ -1732,6 +1773,18 @@ object Val {
+       Arr(pos, result)
+     }
+ 
++    def affineMapped(
++        pos: Position,
++        source: Arr,
++        func: Func,
++        scale: Double,
++        offset: Double,
++        callPos: Position,
++        ev: EvalScope): Arr =
++      if (source.length == 0) Arr(pos, EMPTY_EVAL_ARRAY)
++      else if (source.length < LAZY_VIEW_THRESHOLD) mapped(pos, source, func, callPos, ev)
++      else new AffineMappedArr(pos, source, func, scale, offset, callPos, ev)
++
+     def mapped(pos: Position, source: Arr, func: Func, callPos: Position, ev: EvalScope): Arr =
+       if (source.length == 0) Arr(pos, EMPTY_EVAL_ARRAY)
+       else if (source.length < LAZY_VIEW_THRESHOLD) {
+diff --git a/sjsonnet/src/sjsonnet/stdlib/ArrayModule.scala b/sjsonnet/src/sjsonnet/stdlib/ArrayModule.scala
+index 95c9766..89338b8 100644
+--- a/sjsonnet/src/sjsonnet/stdlib/ArrayModule.scala
++++ b/sjsonnet/src/sjsonnet/stdlib/ArrayModule.scala
+@@ -404,11 +404,34 @@ object ArrayModule extends AbstractFunctionModule {
+       val arg = arr.value
+       arg match {
+         case Val.Str(_, str) => evalStr(func, str, ev, pos.noOffset)
+-        case a: Val.Arr      => Val.Arr.mapped(pos, a, func, pos.noOffset, ev)
+-        case _               => Val.Arr.mapped(pos, arg.asArr, func, pos.noOffset, ev)
++        case a: Val.Arr      => mapArr(pos, a, func, ev)
++        case _               => mapArr(pos, arg.asArr, func, ev)
+       }
+     }
+ 
++    private def mapArr(pos: Position, a: Val.Arr, func: Val.Func, ev: EvalScope): Val.Arr = {
++      val body = func.bodyExpr
++      if (
++        func.params.names.length == 1 &&
++        (func.params.defaultExprs == null || func.params.defaultExprs(0) == null) &&
++        body != null
++      ) {
++        val pattern = linearBytePattern(body, func.defSiteValScope.length)
++        if (pattern != NoBytePattern) {
++          return Val.Arr.affineMapped(
++            pos,
++            a,
++            func,
++            bytePatternMultiplier(pattern).toDouble,
++            bytePatternAddend(pattern).toDouble,
++            pos.noOffset,
++            ev
++          )
++        }
++      }
++      Val.Arr.mapped(pos, a, func, pos.noOffset, ev)
++    }
++
+     private def evalStr(_func: Val.Func, arg: String, ev: EvalScope, pos: Position): Val.Arr = {
+       Val.Arr.mapped(pos, stringChars(pos, arg), _func, pos.noOffset, ev)
+     }
+@@ -1357,6 +1380,13 @@ object ArrayModule extends AbstractFunctionModule {
+           bytePatternMultiplier(bytePattern),
+           bytePatternAddend(bytePattern)
+         )
++      } else if (
++        func.params.names.length == 1 &&
++        (func.params.defaultExprs == null || func.params.defaultExprs(0) == null) &&
++        body != null && body.isInstanceOf[Expr.ValidId] &&
++        body.asInstanceOf[Expr.ValidId].nameIdx == func.defSiteValScope.length
++      ) {
++        Val.Arr.range(pos, 0, sz)
+       } else if (func.params.names.length == 1 && body != null && body.isInstanceOf[Val.Literal]) {
+         // Function body is a constant (e.g. `function(_) 'x'`).
+         Val.Arr.constant(pos, sz, body.asInstanceOf[Val])
+-- 
+2.39.5
