@@ -1,0 +1,53 @@
+From 0c645d8ae13ca6d9b8222f6fc181d81d857f3372 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sun, 20 Dec 2026 12:51:40 +0000
+Subject: [PATCH 35/36] perf(stdlib): add single-pass Long fast path to
+ std.parseInt/parseOctal
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Accumulate digits directly into a Long during validation when length
+fits safely without overflow (<= 18 decimal digits, <= 21 octal digits),
+avoiding str.substring() allocation and a second parse pass via
+Long.parseLong. Longer inputs keep the exact existing BigInteger path.
+
+Benchmarks (vs 74cb9d2):
+- JDK 21 JMH 1.37 RegressionBenchmark (-wi 5 -i 8 -prof gc):
+  - go_suite/parseInt.jsonnet alloc: 74,379 -> 73,305 B/op (-1,074 B/op)
+  - Score: 0.036 ± 0.014 -> 0.041 ± 0.024 ms/op (within noise)
+- Scala Native 0.5.14-SNAPSHOT Immix (interleaved n=41, with 0036):
+  - go_suite/parseInt.jsonnet: 3.385 ms (1,193 MF) -> 3.227 ms (1,157 MF) (-4.7%, -36 MF)
+- Full 51-case scoreboard vs jrsonnet v0.5.0-pre98:
+  - Net runtime: 49W/2L -> 50W/1L (only jdk17_suite/hash.jsonnet remains)
+---
+ sjsonnet/src/sjsonnet/stdlib/StringModule.scala | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/sjsonnet/src/sjsonnet/stdlib/StringModule.scala b/sjsonnet/src/sjsonnet/stdlib/StringModule.scala
+index 7a5513e..88efdf7 100644
+--- a/sjsonnet/src/sjsonnet/stdlib/StringModule.scala
++++ b/sjsonnet/src/sjsonnet/stdlib/StringModule.scala
+@@ -1106,6 +1106,20 @@ object StringModule extends AbstractFunctionModule {
+ 
+   private def parseDigitNat(str: String, start: Int, base: Int, baseName: String): Double = {
+     val len = str.length
++    val maxSafeDigits = if (base == 10) 18 else 21
++    if (len - start <= maxSafeDigits) {
++      var acc = 0L
++      var i = start
++      while (i < len) {
++        val digit = str.charAt(i) - '0'
++        if (digit < 0 || digit >= base) {
++          Error.fail("Cannot parse '" + str + "' as an integer in " + baseName)
++        }
++        acc = acc * base + digit
++        i += 1
++      }
++      return acc.toDouble
++    }
+     // Validate all digits first
+     var i = start
+     while (i < len) {
+-- 
+2.39.5
