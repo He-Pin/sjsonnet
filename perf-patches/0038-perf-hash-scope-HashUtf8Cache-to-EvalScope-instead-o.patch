@@ -1,0 +1,188 @@
+From 7630c8800a4ca00d8b28b712f0e1e20648518d66 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sun, 20 Dec 2026 13:40:16 +0000
+Subject: [PATCH] perf(hash): scope HashUtf8Cache to EvalScope instead of
+ ThreadLocal
+
+Replace the ThreadLocal[HashUtf8Cache] from 9ab5a17 with per-evaluation
+fields on EvalScope (hashUtf8Str, hashUtf8Bytes, hashUtf8Len) and pass
+ev from EncodingModule into Platform.{md5,sha1,sha256,sha512,sha3}(s, ev),
+keeping 1-arg Platform overloads as uncached fallbacks. This makes the
+UTF-8 buffer cache virtual-thread-safe and GC-eligible immediately after
+each evaluation finishes, with zero wrapper object allocation.
+
+Benchmarks (jdk17_suite/hash.jsonnet):
+- Output parity: byte-exact (857 B) vs r25_opt, r26_hash, and jrsonnet.
+- JDK 21 JMH 1.37 (-wi 5 -i 8 -f 1 -prof gc):
+  - vs 486c7f3 (3.192 ms/op, 3,804,488 B/op): 3.001 +- 0.293 ms/op, 2,641,834 B/op (-30.6% alloc)
+  - vs 9ab5a17 (2.671 ms/op, 2,641,666 B/op): alloc identical (2.64 MB/op); latency within run variance (2.837-3.001 ms/op)
+- Scala Native 0.5.14-SNAPSHOT Immix (interleaved n=41):
+  - r25_opt: 10.416 ms (2,283 MF)
+  - r26_hash: 9.488 ms (2,164 MF)
+  - r27_hash: 9.615 ms (2,167 MF, -0.801 ms / -116 MF vs r25_opt; ~parity vs r26_hash)
+  - jrsonnet: 2.987 ms (187 MF)
+- Startup (-e 1, interleaved n=31): r27_hash 2.804 ms (1,133 MF) vs r26_hash 2.779 ms (1,130 MF).
+---
+ sjsonnet/src-js/sjsonnet/Platform.scala       |  5 +++
+ sjsonnet/src-jvm/sjsonnet/Platform.scala      | 34 ++++++++--------
+ sjsonnet/src-native/sjsonnet/Platform.scala   | 40 ++++++++++---------
+ sjsonnet/src/sjsonnet/Val.scala               |  5 +++
+ .../src/sjsonnet/stdlib/EncodingModule.scala  | 18 ++++-----
+ 5 files changed, 58 insertions(+), 44 deletions(-)
+
+diff --git a/sjsonnet/src-js/sjsonnet/Platform.scala b/sjsonnet/src-js/sjsonnet/Platform.scala
+index da8a92e..a790d01 100644
+--- a/sjsonnet/src-js/sjsonnet/Platform.scala
++++ b/sjsonnet/src-js/sjsonnet/Platform.scala
+@@ -519,0 +520 @@ object Platform {
++  def md5(s: String, ev: EvalScope): String = md5(s)
+@@ -522,0 +524 @@ object Platform {
++  def sha1(s: String, ev: EvalScope): String = sha1(s)
+@@ -525,0 +528 @@ object Platform {
++  def sha256(s: String, ev: EvalScope): String = sha256(s)
+@@ -528,0 +532 @@ object Platform {
++  def sha512(s: String, ev: EvalScope): String = sha512(s)
+@@ -531,0 +536 @@ object Platform {
++  def sha3(s: String, ev: EvalScope): String = sha3(s)
+diff --git a/sjsonnet/src-jvm/sjsonnet/Platform.scala b/sjsonnet/src-jvm/sjsonnet/Platform.scala
+index dbd5e26..0b42517 100644
+--- a/sjsonnet/src-jvm/sjsonnet/Platform.scala
++++ b/sjsonnet/src-jvm/sjsonnet/Platform.scala
+@@ -517,6 +516,0 @@ object Platform {
+-  private final class HashUtf8Cache {
+-    var lastStr: String = _
+-    var lastBytes: Array[Byte] = _
+-  }
+-
+-  private val hashUtf8Cache = ThreadLocal.withInitial(() => new HashUtf8Cache)
+@@ -525 +519,4 @@ object Platform {
+-  private def computeHash(tl: ThreadLocal[java.security.MessageDigest], s: String): String = {
++  private def computeHash(
++      tl: ThreadLocal[java.security.MessageDigest],
++      s: String,
++      ev: EvalScope): String = {
+@@ -528 +524,0 @@ object Platform {
+-    val cache = hashUtf8Cache.get()
+@@ -530 +526,2 @@ object Platform {
+-      if (cache.lastStr eq s) cache.lastBytes
++      if (ev == null) s.getBytes(UTF_8)
++      else if (ev.hashUtf8Str eq s) ev.hashUtf8Bytes
+@@ -534,2 +531,2 @@ object Platform {
+-          cache.lastStr = s
+-          cache.lastBytes = b
++          ev.hashUtf8Str = s
++          ev.hashUtf8Bytes = b
+@@ -542 +539,2 @@ object Platform {
+-  def md5(s: String): String = computeHash(md5Digest, s)
++  def md5(s: String): String = computeHash(md5Digest, s, null)
++  def md5(s: String, ev: EvalScope): String = computeHash(md5Digest, s, ev)
+@@ -544 +542,2 @@ object Platform {
+-  def sha1(s: String): String = computeHash(sha1Digest, s)
++  def sha1(s: String): String = computeHash(sha1Digest, s, null)
++  def sha1(s: String, ev: EvalScope): String = computeHash(sha1Digest, s, ev)
+@@ -546 +545,2 @@ object Platform {
+-  def sha256(s: String): String = computeHash(sha256Digest, s)
++  def sha256(s: String): String = computeHash(sha256Digest, s, null)
++  def sha256(s: String, ev: EvalScope): String = computeHash(sha256Digest, s, ev)
+@@ -548 +548,2 @@ object Platform {
+-  def sha512(s: String): String = computeHash(sha512Digest, s)
++  def sha512(s: String): String = computeHash(sha512Digest, s, null)
++  def sha512(s: String, ev: EvalScope): String = computeHash(sha512Digest, s, ev)
+@@ -551 +552,2 @@ object Platform {
+-  def sha3(s: String): String = computeHash(sha3Digest, s)
++  def sha3(s: String): String = computeHash(sha3Digest, s, null)
++  def sha3(s: String, ev: EvalScope): String = computeHash(sha3Digest, s, ev)
+diff --git a/sjsonnet/src-native/sjsonnet/Platform.scala b/sjsonnet/src-native/sjsonnet/Platform.scala
+index 27be87f..da164f7 100644
+--- a/sjsonnet/src-native/sjsonnet/Platform.scala
++++ b/sjsonnet/src-native/sjsonnet/Platform.scala
+@@ -490,7 +489,0 @@ object Platform {
+-  private final class HashUtf8Cache {
+-    var lastStr: String = _
+-    var lastBytes: Array[Byte] = _
+-    var lastLen: Int = 0
+-  }
+-
+-  private val hashUtf8Cache = ThreadLocal.withInitial(() => new HashUtf8Cache)
+@@ -556 +549,4 @@ object Platform {
+-  private def computeHash(tl: ThreadLocal[java.security.MessageDigest], s: String): String = {
++  private def computeHash(
++      tl: ThreadLocal[java.security.MessageDigest],
++      s: String,
++      ev: EvalScope): String = {
+@@ -559 +554,0 @@ object Platform {
+-    val cache = hashUtf8Cache.get()
+@@ -561 +556,2 @@ object Platform {
+-      if (cache.lastStr eq s) (cache.lastBytes, cache.lastLen)
++      if (ev == null) encodeUtf8Into(s, null)
++      else if (ev.hashUtf8Str eq s) (ev.hashUtf8Bytes, ev.hashUtf8Len)
+@@ -563 +559,2 @@ object Platform {
+-        val (buf, n) = encodeUtf8Into(s, if (s.length <= MaxCachedHashStrLen) cache.lastBytes else null)
++        val (buf, n) =
++          encodeUtf8Into(s, if (s.length <= MaxCachedHashStrLen) ev.hashUtf8Bytes else null)
+@@ -565,3 +562,3 @@ object Platform {
+-          cache.lastStr = s
+-          cache.lastBytes = buf
+-          cache.lastLen = n
++          ev.hashUtf8Str = s
++          ev.hashUtf8Bytes = buf
++          ev.hashUtf8Len = n
+@@ -575 +572,2 @@ object Platform {
+-  def md5(s: String): String = computeHash(md5Digest, s)
++  def md5(s: String): String = computeHash(md5Digest, s, null)
++  def md5(s: String, ev: EvalScope): String = computeHash(md5Digest, s, ev)
+@@ -577 +575,2 @@ object Platform {
+-  def sha1(s: String): String = computeHash(sha1Digest, s)
++  def sha1(s: String): String = computeHash(sha1Digest, s, null)
++  def sha1(s: String, ev: EvalScope): String = computeHash(sha1Digest, s, ev)
+@@ -579 +578,2 @@ object Platform {
+-  def sha256(s: String): String = computeHash(sha256Digest, s)
++  def sha256(s: String): String = computeHash(sha256Digest, s, null)
++  def sha256(s: String, ev: EvalScope): String = computeHash(sha256Digest, s, ev)
+@@ -581 +581,2 @@ object Platform {
+-  def sha512(s: String): String = computeHash(sha512Digest, s)
++  def sha512(s: String): String = computeHash(sha512Digest, s, null)
++  def sha512(s: String, ev: EvalScope): String = computeHash(sha512Digest, s, ev)
+@@ -584 +585,2 @@ object Platform {
+-  def sha3(s: String): String = computeHash(sha3Digest, s)
++  def sha3(s: String): String = computeHash(sha3Digest, s, null)
++  def sha3(s: String, ev: EvalScope): String = computeHash(sha3Digest, s, ev)
+diff --git a/sjsonnet/src/sjsonnet/Val.scala b/sjsonnet/src/sjsonnet/Val.scala
+index 531cd43..8f84d3b 100644
+--- a/sjsonnet/src/sjsonnet/Val.scala
++++ b/sjsonnet/src/sjsonnet/Val.scala
+@@ -3496,0 +3497,5 @@ abstract class EvalScope extends EvalErrorScope with Ordering[Val] {
++
++  // Per-evaluation 1-entry UTF-8 encoding cache for std.md5/sha* (avoids ThreadLocal retention).
++  private[sjsonnet] var hashUtf8Str: String = _
++  private[sjsonnet] var hashUtf8Bytes: Array[Byte] = _
++  private[sjsonnet] var hashUtf8Len: Int = _
+diff --git a/sjsonnet/src/sjsonnet/stdlib/EncodingModule.scala b/sjsonnet/src/sjsonnet/stdlib/EncodingModule.scala
+index e581071..f4c5326 100644
+--- a/sjsonnet/src/sjsonnet/stdlib/EncodingModule.scala
++++ b/sjsonnet/src/sjsonnet/stdlib/EncodingModule.scala
+@@ -44 +44 @@ object EncodingModule extends AbstractFunctionModule {
+-      Val.Str(pos, Platform.md5(s.value.asString))
++      Val.Str(pos, Platform.md5(s.value.asString, ev))
+@@ -160,2 +160,2 @@ object EncodingModule extends AbstractFunctionModule {
+-    builtin("sha1", "str") { (_, _, str: String) =>
+-      Platform.sha1(str)
++    builtin("sha1", "str") { (_, ev, str: String) =>
++      Platform.sha1(str, ev)
+@@ -172,2 +172,2 @@ object EncodingModule extends AbstractFunctionModule {
+-    builtin("sha256", "str") { (_, _, str: String) =>
+-      Platform.sha256(str)
++    builtin("sha256", "str") { (_, ev, str: String) =>
++      Platform.sha256(str, ev)
+@@ -184,2 +184,2 @@ object EncodingModule extends AbstractFunctionModule {
+-    builtin("sha512", "str") { (_, _, str: String) =>
+-      Platform.sha512(str)
++    builtin("sha512", "str") { (_, ev, str: String) =>
++      Platform.sha512(str, ev)
+@@ -196,2 +196,2 @@ object EncodingModule extends AbstractFunctionModule {
+-    builtin("sha3", "str") { (_, _, str: String) =>
+-      Platform.sha3(str)
++    builtin("sha3", "str") { (_, ev, str: String) =>
++      Platform.sha3(str, ev)
+-- 
+2.39.5
